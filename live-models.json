@@ -1,0 +1,10 @@
+{
+  "ru": {
+    "name": "vosk-model-small-ru-0.22",
+    "sha256": "961D5FF98A17F4AA6DE69864D0AA71FA5BAC682301D2B5D17A3F24C5C99A46D4"
+  },
+  "en": {
+    "name": "vosk-model-small-en-us-0.15",
+    "sha256": "30F26242C4EB449F948E42CB302DD7A686CB29A3423A8367F99FF41780942498"
+  }
+}

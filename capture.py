@@ -79,7 +79,7 @@ class Input:
         return f"{kind(self.device)} {db:5.1f} dBFS {'#' * max(0, int((db + 60) / 4)):<15}"
 
 
-def capture(audio, sources, seconds, consume):
+def capture(audio, sources, seconds, consume, tick=None):
     with ExitStack() as stack:
         streams = []
         for source in sources:
@@ -94,10 +94,35 @@ def capture(audio, sources, seconds, consume):
                 for samples in source.drain():
                     consume(kind(source.device), samples)
             now = time.monotonic()
-            if now - last >= 0.2:
+            if tick:
+                tick(now)
+            elif now - last >= 0.2:
                 print(" | ".join(s.meter() for s in sources), end="\r", flush=True)
                 last = now
             time.sleep(0.01)
+
+
+def choose_sources(audio, args):
+    entries, defaults = devices(audio)
+    for d in entries:
+        index, name = d["index"], kind(d)
+        star = "*" if defaults[name] == index else " "
+        print(f"{star} {index} {name:6} {d['name']} ({d['maxInputChannels']} ch)")
+    if args.list:
+        return []
+    mode = args.source or input("Источник: mic / system / both (Enter — выход): ").strip()
+    if not mode:
+        return []
+    if mode not in ("mic", "system", "both"):
+        raise ValueError("Укажите mic, system или both.")
+    sources = []
+    for name in (("mic", "system") if mode == "both" else (mode,)):
+        index = getattr(args, name)
+        if index is None and not args.source:
+            value = input(f"Номер {name} [{defaults[name]}]: ").strip()
+            index = int(value) if value else None
+        sources.append(Input(select(entries, name, defaults[name] if index is None else index)))
+    return sources
 
 
 def main():
@@ -112,25 +137,9 @@ def main():
         parser.error("--seconds >= 0")
     audio = pa.PyAudio()
     try:
-        entries, defaults = devices(audio)
-        for d in entries:
-            index, name = d["index"], kind(d)
-            star = "*" if defaults[name] == index else " "
-            print(f"{star} {index} {name:6} {d['name']} ({d['maxInputChannels']} ch)")
-        if args.list:
+        sources = choose_sources(audio, args)
+        if not sources:
             return
-        mode = args.source or input("Источник: mic / system / both (Enter — выход): ").strip()
-        if not mode:
-            return
-        if mode not in ("mic", "system", "both"):
-            raise ValueError("Укажите mic, system или both.")
-        sources = []
-        for name in (("mic", "system") if mode == "both" else (mode,)):
-            index = getattr(args, name)
-            if index is None and not args.source:
-                value = input(f"Номер {name} [{defaults[name]}]: ").strip()
-                index = int(value) if value else None
-            sources.append(Input(select(entries, name, defaults[name] if index is None else index)))
         print("Проверка уровней без сохранения звука. Ctrl+C — остановить.")
         try:
             capture(audio, sources, args.seconds, lambda source, samples: None)
