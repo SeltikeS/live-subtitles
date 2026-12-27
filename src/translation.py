@@ -65,13 +65,15 @@ def engine(model_class=NLLB):
     return model_class()
 
 
-def translate(cues, source, target, width, *, quiet=False, model_class=NLLB):
+def translate(cues, source, target, width, *, quiet=False, model_class=NLLB, checkpoint=None):
     if not cues or source == target:
         return cues
     model_class.validate(source, target)
     model = engine(model_class)
     output = []
     for pos in range(0, len(cues), 8):
+        if checkpoint:
+            checkpoint()
         batch = cues[pos:pos + 8]
         texts = [" ".join(cue["text"].split()) for cue in batch]
         translated = model.batch(texts, source, target)
