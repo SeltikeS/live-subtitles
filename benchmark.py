@@ -35,7 +35,7 @@ def gpu_memory():
                                 "--format=csv,noheader,nounits"]))
 
 
-def recognize(engine, size, wav, language):
+def recognize(engine, size, wav, language, device="cuda"):
     if engine == "cpp":
         cli = next(Path(".tools").rglob("whisper-cli.exe"))
         result = sp.run([cli, "-m", f"models/ggml-{size}.bin", "-f", wav,
@@ -52,8 +52,8 @@ def recognize(engine, size, wav, language):
     os.environ["HF_HUB_OFFLINE"] = "1"
     from faster_whisper import WhisperModel
 
-    model = WhisperModel(str(Path("models") / size), device="cuda",
-                         compute_type="float16", local_files_only=True)
+    model = WhisperModel(str(Path("models") / size), device=device,
+                         compute_type="float16" if device == "cuda" else "int8", local_files_only=True)
     import numpy as np
     with wave.open(str(wav)) as stream:
         pcm = stream.readframes(stream.getnframes())
