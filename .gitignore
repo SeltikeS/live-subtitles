@@ -1,0 +1,9 @@
+.agents/
+.venv/
+.tools/
+models/
+samples/
+results/
+__pycache__/
+*.log
+whisper.zip
