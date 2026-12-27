@@ -1,11 +1,33 @@
 param(
     [ValidateSet('auto','cpu','cuda')][string]$Device='auto',
-    [ValidateSet('small','large-v3')][string]$Model
+    [ValidateSet('small','large-v3')][string]$Model,
+    [switch]$TranslationOnly
 )
 $ErrorActionPreference='Stop'
 $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
 Set-Location -LiteralPath $PSScriptRoot
 if (![Environment]::Is64BitOperatingSystem) {throw 'Windows x64 required'}
+function Fetch-Verified($url,$path,$sha) {
+    if ((Test-Path -LiteralPath $path) -and ((Get-FileHash -LiteralPath $path).Hash -eq $sha)) {return}
+    Write-Host "Downloading $path"
+    curl.exe --fail --location --retry 3 --connect-timeout 30 --output "$path.part" "$url"
+    if ($LASTEXITCODE -or (Get-FileHash -LiteralPath "$path.part").Hash -ne $sha) {throw "Download or checksum failed: $path"}
+    Move-Item -LiteralPath "$path.part" -Destination $path -Force
+}
+if ($TranslationOnly) {
+    $python = '.venv\Scripts\python.exe'
+    if (!(Test-Path $python)) {throw 'Run install.cmd first.'}
+    Write-Host 'NLLB-200 INT8 (~643 MB). CC BY-NC 4.0, non-commercial use only.'
+    $manifest = Get-Content -Raw translation-model.json | ConvertFrom-Json
+    New-Item -ItemType Directory -Force models/nllb | Out-Null
+    foreach ($file in $manifest.files.psobject.Properties) {
+        Fetch-Verified "https://huggingface.co/$($manifest.repo)/resolve/$($manifest.revision)/$($file.Name)" "models/nllb/$($file.Name)" $file.Value
+    }
+    & $python -X utf8 -c "from translation import translate; translate([dict(text='Hello world!')], 'en', 'ru', 42)"
+    if ($LASTEXITCODE) {throw 'Translation check failed'}
+    Write-Host 'Ready! Open translate.cmd or settings.cmd.'
+    exit 0
+}
 if (!$Model) {
     $Model = 'small'
     if ((Read-Host 'Whisper model: [1] small (~0.5 GB, default), [2] large-v3 (~3 GB)') -eq '2') {$Model='large-v3'}
@@ -20,13 +42,6 @@ if ($automatic) {
 }
 Write-Host "Installing $Model for $Device"
 New-Item -ItemType Directory -Force .runtime,"models/$Model" | Out-Null
-function Fetch-Verified($url,$path,$sha) {
-    if ((Test-Path -LiteralPath $path) -and ((Get-FileHash -LiteralPath $path).Hash -eq $sha)) {return}
-    Write-Host "Downloading $path"
-    curl.exe --fail --location --retry 3 --connect-timeout 30 --output "$path.part" "$url"
-    if ($LASTEXITCODE -or (Get-FileHash -LiteralPath "$path.part").Hash -ne $sha) {throw "Download or checksum failed: $path"}
-    Move-Item -LiteralPath "$path.part" -Destination $path -Force
-}
 $uv = '.runtime\uv.exe'
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $PSScriptRoot '.runtime\python'
 Fetch-Verified 'https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip' '.runtime\uv.zip' '4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f'

@@ -76,14 +76,15 @@ def render(kind, cues, metadata):
     return "".join(blocks)
 
 
-def export(root, video, cues, formats, metadata):
+def export(root, video, cues, formats, metadata, variants=()):
     root.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp) / "output"
         stage.mkdir()
-        for kind in formats:
-            (stage / f"{video.stem}.{kind}").write_text(
-                render(kind, cues, metadata), encoding="utf-8")
+        for suffix, items, info in [("", cues, metadata), *variants]:
+            for kind in formats:
+                (stage / f"{video.stem}{suffix}.{kind}").write_text(
+                    render(kind, items, info), encoding="utf-8")
         index = 1
         while True:
             dest = root / (video.stem if index == 1 else f"{video.stem} ({index})")
