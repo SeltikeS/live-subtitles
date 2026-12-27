@@ -1,7 +1,8 @@
 param(
     [ValidateSet('auto','cpu','cuda')][string]$Device='auto',
     [ValidateSet('small','large-v3')][string]$Model,
-    [switch]$TranslationOnly
+    [switch]$TranslationOnly,
+    [switch]$LiveOnly
 )
 $ErrorActionPreference='Stop'
 $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
@@ -28,7 +29,7 @@ if ($TranslationOnly) {
     Write-Host 'Ready! Open translate.cmd or settings.cmd.'
     exit 0
 }
-if (!$Model) {
+if (!$Model -and !$LiveOnly) {
     $Model = 'small'
     if ((Read-Host 'Whisper model: [1] small (~0.5 GB, default), [2] large-v3 (~3 GB)') -eq '2') {$Model='large-v3'}
 }
@@ -40,7 +41,7 @@ if ($automatic) {
         if ($driver -and ([version]$driver -ge [version]'528.33')) {$Device='cuda'}
     }
 }
-Write-Host "Installing $Model for $Device"
+if (!$LiveOnly) {Write-Host "Installing $Model for $Device"}
 New-Item -ItemType Directory -Force .runtime,"models/$Model" | Out-Null
 $uv = '.runtime\uv.exe'
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $PSScriptRoot '.runtime\python'
@@ -50,6 +51,22 @@ $python = '.venv\Scripts\python.exe'
 if (!(Test-Path $python)) {
     & $uv venv --managed-python --python 3.12 .venv
     if ($LASTEXITCODE) {throw 'Failed to prepare Python 3.12'}
+}
+if ($LiveOnly) {
+    & $uv pip install --python $python --only-binary :all: -r requirements-live.txt
+    if ($LASTEXITCODE) {throw 'Failed to install Vosk'}
+    New-Item -ItemType Directory -Force models/vosk | Out-Null
+    $models = Get-Content -Raw live-models.json | ConvertFrom-Json
+    foreach ($entry in $models.psobject.Properties) {
+        $name = $entry.Value.name
+        $archive = "models/vosk/$name.zip"
+        Fetch-Verified "https://alphacephei.com/vosk/models/$name.zip" $archive $entry.Value.sha256
+        Expand-Archive -LiteralPath $archive -DestinationPath models/vosk -Force
+    }
+    & $python -X utf8 live.py --check
+    if ($LASTEXITCODE) {throw 'Model check failed'}
+    Write-Host 'Ready! Open live.cmd'
+    exit 0
 }
 $req = if ($Device -eq 'cuda') {'requirements.txt'} else {'requirements-cpu.txt'}
 & $uv pip install --python $python --only-binary :all: -r $req

@@ -40,7 +40,7 @@ def engine():
             Tokenizer.from_file(str(MODEL / "tokenizer.json")))
 
 
-def translate(cues, source, target, width):
+def translate(cues, source, target, width, *, quiet=False):
     if not cues or source == target:
         return cues
     if source not in LANGS:
@@ -64,7 +64,8 @@ def translate(cues, source, target, width):
             if not text:
                 raise ValueError("Модель вернула пустой перевод.")
             output.append({**cue, "text": wrap(text, width)})
-        print(f"Перевод {source} → {target}: {len(output)}/{len(cues)}", flush=True)
+        if not quiet:
+            print(f"Перевод {source} → {target}: {len(output)}/{len(cues)}", flush=True)
     return output
 
 
