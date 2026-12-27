@@ -9,6 +9,7 @@ import time
 import av
 import imageio_ffmpeg
 import numpy as np
+from profiles import PROFILES, resolve
 from recognition import FILE_MODELS, FileRecognizer
 from subtitles import FORMATS, captions, export
 
@@ -16,7 +17,7 @@ from translation import NLLB, read_cues, translate
 
 CONFIG = Path(".runtime/settings.json")
 RATE = 16000
-DEFAULTS = dict(model="small", device="cpu", language="auto", track=1,
+DEFAULTS = dict(profile="manual", model="small", device="cpu", language="auto", track=1,
                 formats=list(FORMATS), width=42, target="off", bilingual="yes")
 
 
@@ -35,7 +36,7 @@ def choose_files():
 def save(settings):
     CONFIG.parent.mkdir(exist_ok=True)
     temp = CONFIG.with_suffix(".tmp")
-    temp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    temp.write_text(json.dumps({key: settings[key] for key in DEFAULTS}, indent=2), encoding="utf-8")
     temp.replace(CONFIG)
 
 
@@ -57,6 +58,9 @@ def parse_options(settings):
     parser = argparse.ArgumentParser(description="Live Subtitles")
     parser.add_argument("videos", nargs="*", type=Path)
     parser.add_argument("--check", nargs=2, metavar=("MODEL", "DEVICE"))
+    parser.add_argument("--profile", choices=["manual", *PROFILES])
+    parser.add_argument("--pause-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--output-dir", type=Path, default=Path("results"))
     parser.add_argument("--model", choices=FILE_MODELS)
     parser.add_argument("--device", choices=["cpu", "cuda"])
     parser.add_argument("--language", help="auto, ru, en, ...")
@@ -90,12 +94,19 @@ def parse_options(settings):
             value = input(f"{label} [{current}]: ").strip().lower()
             if value:
                 setattr(args, key, int(value) if key in ("track", "width") else value)
+    if args.profile not in (None, "manual") and (args.model or args.device):
+        parser.error("Use --profile or --model/--device")
+    if args.check or args.settings or args.model or args.device:
+        settings["profile"] = "manual"
     if args.check:
         settings.update(model=args.check[0], device=args.check[1])
     for key in DEFAULTS:
         value = getattr(args, key)
         if value is not None:
             settings[key] = [x.strip() for x in value.split(",")] if key == "formats" else value
+    if settings["profile"] not in ("manual", *PROFILES):
+        parser.error("Unknown performance profile")
+    settings = resolve(settings)
     if settings["target"] not in ("ru", "en", "off") or settings["bilingual"] not in ("yes", "no"):
         parser.error("Use --target ru/en/off and --bilingual yes/no")
     if settings["track"] < 1 or not 20 <= settings["width"] <= 80:
@@ -108,7 +119,19 @@ def parse_options(settings):
         from faster_whisper.tokenizer import _LANGUAGE_CODES
         if settings["language"] not in _LANGUAGE_CODES:
             parser.error("Unknown language code")
+    args.output_dir = args.output_dir.resolve()
     return args, settings
+
+
+def wait_for_live(marker):
+    if not marker or not marker.exists():
+        return 0
+    start = time.monotonic()
+    print("Пауза на время эфира…", flush=True)
+    while marker.exists():
+        time.sleep(0.2)
+    print("Продолжаю обработку.", flush=True)
+    return time.monotonic() - start
 
 
 def windows(stream, seconds=60, context=2):
@@ -148,6 +171,7 @@ def transcribe(video, model, settings, duration, translator=NLLB):
         try:
             end = 0
             for audio, offset, left, end, final in windows(proc.stdout):
+                started += wait_for_live(settings.get("_pause"))
                 for a, b, text, detected in words_for_window(model, audio, offset, left, end, language):
                     language = detected
                     if words and a < words[-1][1] and text.strip() == words[-1][2].strip():
@@ -166,7 +190,7 @@ def transcribe(video, model, settings, duration, translator=NLLB):
                 proc.kill()
     cues = captions(words, settings["width"])
     metadata = dict(source=video.name, track=settings["track"], language=language,
-                    model=settings["model"], duration_ms=round(end * 1000))
+                    model=settings["model"], profile=settings.get("profile", "manual"), duration_ms=round(end * 1000))
     write_results(video, cues, metadata, settings, translator)
 
 
@@ -175,9 +199,10 @@ def write_results(video, cues, metadata, settings, translator=NLLB):
     variants = []
     if target != "off" and language != target and cues:
         try:
-            translated = translate(cues, language, target, settings["width"], model_class=translator)
+            translated = translate(cues, language, target, settings["width"], model_class=translator,
+                                   checkpoint=lambda: wait_for_live(settings.get("_pause")))
         except (RuntimeError, ValueError, OSError):
-            original = export(Path("results"), video, cues, settings["formats"], metadata)
+            original = export(settings.get("_output", Path("results")), video, cues, settings["formats"], metadata)
             print(f"Оригинал сохранён: {original.resolve()}")
             raise
         info = dict(metadata, language=target, source_language=language,
@@ -189,7 +214,7 @@ def write_results(video, cues, metadata, settings, translator=NLLB):
             variants.append((f".{language}-{target}", dual, dict(info, bilingual=True)))
     elif target == language:
         print("Языки совпадают. Сохраняю только оригинал.")
-    folder = export(Path("results"), video, cues, settings["formats"], metadata, variants)
+    folder = export(settings.get("_output", Path("results")), video, cues, settings["formats"], metadata, variants)
     print(f"{len(cues)} реплик · {language or 'речь не обнаружена'} · {folder.resolve()}")
 
 
@@ -199,6 +224,8 @@ def main():
 
 
 def process(args, settings, model_class, translator=NLLB):
+    if hasattr(args, "output_dir"):
+        settings = dict(settings, _output=args.output_dir, _pause=args.pause_file)
     if args.check or args.settings:
         model = model_class(settings)
         if args.check:
@@ -213,6 +240,7 @@ def process(args, settings, model_class, translator=NLLB):
     failed = False
     for i, video in enumerate(videos, 1):
         try:
+            wait_for_live(settings.get("_pause"))
             print(f"[{i}/{len(videos)}] {video.name}", flush=True)
             if video.suffix.lower() in (".srt", ".vtt", ".json"):
                 cues, detected = read_cues(video)

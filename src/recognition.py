@@ -9,6 +9,7 @@ import time
 from typing import Iterable, Protocol
 
 import numpy as np
+from profiles import decoder_options
 
 
 @dataclass(frozen=True)
@@ -41,17 +42,17 @@ class Whisper:
         from faster_whisper import WhisperModel
 
         print(f"Whisper {size} / {device}", file=sys.stderr)
+        self.beam, threads = decoder_options(settings)
         self.backend = WhisperModel(str(path), device=device, local_files_only=True,
-                            compute_type="float16" if device == "cuda" else "int8")
+                                    cpu_threads=threads,
+                                    compute_type="float16" if device == "cuda" else "int8")
 
     def words(self, audio, language):
-        from faster_whisper.vad import get_speech_timestamps
-
-        if not get_speech_timestamps(audio, min_speech_duration_ms=120):
+        if not audio.any():
             return
         segments, info = self.backend.transcribe(
-            audio, language=language, word_timestamps=True, condition_on_previous_text=False,
-            vad_filter=True, vad_parameters=dict(min_silence_duration_ms=550, speech_pad_ms=180))
+            audio, language=language, beam_size=self.beam, word_timestamps=True, condition_on_previous_text=False,
+            vad_filter=True, vad_parameters=dict(min_speech_duration_ms=120, min_silence_duration_ms=550, speech_pad_ms=180))
         for segment in segments:
             for word in segment.words or []:
                 yield Word(word.start, word.end, word.word, info.language)

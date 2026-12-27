@@ -1,6 +1,7 @@
 """Windows desktop controller for local live captions."""
 import sys
 from pathlib import Path
+from uuid import uuid4
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal, QPoint, QProcess
@@ -373,6 +374,10 @@ class Window(QWidget):
 
     def build_video(self):
         layout = self.page("Видео и файлы")
+        self.pause_marker = Path(".runtime") / f"pause-{uuid4().hex}"
+        self.priority = QCheckBox("Приостанавливать обработку файлов на время эфира")
+        self.priority.setChecked(self.store.value("priority", True, type=bool))
+        self.priority.toggled.connect(self.sync_priority)
         self.video = QProcess(self)
         self.video.setProcessChannelMode(QProcess.MergedChannels)
         self.video.readyReadStandardOutput.connect(self.output)
@@ -389,6 +394,7 @@ class Window(QWidget):
         hint = label("Перетащите файлы в окно. Для SRT и VTT выберите язык оригинала и перевод.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        layout.addWidget(self.priority)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("Выберите видео или субтитры SRT, VTT, JSON.")
@@ -434,6 +440,18 @@ class Window(QWidget):
         if paths:
             self.process_files(paths)
 
+    def sync_priority(self):
+        active = self.worker is not None and self.worker.target != "monitor"
+        pause = active and self.priority.isChecked()
+        try:
+            if pause:
+                self.pause_marker.parent.mkdir(exist_ok=True)
+                self.pause_marker.touch()
+            else:
+                self.pause_marker.unlink(missing_ok=True)
+        except OSError as error:
+            self.message.setText(str(error))
+
     def process_files(self, paths, tracks=False):
         self.tabs.setCurrentIndex(2)
         if self.video.state() != QProcess.NotRunning:
@@ -444,6 +462,9 @@ class Window(QWidget):
         except ValueError as error:
             self.log.setPlainText(str(error))
             return
+        if not tracks:
+            self.sync_priority()
+            options.extend(["--pause-file", str(self.pause_marker)])
         self.tracks.setEnabled(False)
         self.sample.setEnabled(False)
         self.files.setEnabled(False)
@@ -494,6 +515,7 @@ class Window(QWidget):
         if monitor:
             self.status.setText("Проверка звука")
             self.worker.levels.connect(self.current.setText)
+        self.sync_priority()
         self.worker.caption.connect(self.receive)
         self.worker.failed.connect(self.message.setText)
         self.worker.finished.connect(self.finished)
@@ -536,6 +558,7 @@ class Window(QWidget):
     def finished(self):
         self.worker.deleteLater()
         self.worker = None
+        self.sync_priority()
         self.start.setEnabled(True)
         self.panel.setEnabled(True)
         self.monitor.setEnabled(True)
@@ -579,6 +602,7 @@ class Window(QWidget):
             self.store.setValue(key + "/lang", lang.currentData())
         for key in ("font_size", "alpha", "delay"):
             self.store.setValue(key, getattr(self, key).value())
+        self.store.setValue("priority", self.priority.isChecked())
         self.store.setValue("color", self.color)
         self.store.setValue("lock", self.lock.isChecked())
         self.store.setValue("target", self.target.currentData())
@@ -602,3 +626,5 @@ if __name__ == "__main__":
     if sys.argv[1:]:
         window.process_files(sys.argv[1:])
     sys.exit(app.exec())
+
+    def build_overlay(self):undefined
