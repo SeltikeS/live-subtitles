@@ -1,7 +1,6 @@
 """Local video transcription on Windows."""
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -10,9 +9,10 @@ import time
 import av
 import imageio_ffmpeg
 import numpy as np
+from recognition import FILE_MODELS, FileRecognizer
 from subtitles import FORMATS, captions, export
 
-from translation import LANGS, read_cues, translate
+from translation import NLLB, read_cues, translate
 
 CONFIG = Path(".runtime/settings.json")
 RATE = 16000
@@ -40,15 +40,24 @@ def save(settings):
 
 
 def options():
+    settings = preferences()
+    return parse_options(settings)
+
+
+def preferences():
     settings = DEFAULTS.copy()
     if CONFIG.exists():
         settings.update(json.loads(CONFIG.read_text(encoding="utf-8")))
     elif (Path(sys.prefix) / "Lib/site-packages/nvidia/cublas").exists():
         settings["device"] = "cuda"
+    return settings
+
+
+def parse_options(settings):
     parser = argparse.ArgumentParser(description="Live Subtitles")
     parser.add_argument("videos", nargs="*", type=Path)
     parser.add_argument("--check", nargs=2, metavar=("MODEL", "DEVICE"))
-    parser.add_argument("--model", choices=["small", "large-v3"])
+    parser.add_argument("--model", choices=FILE_MODELS)
     parser.add_argument("--device", choices=["cpu", "cuda"])
     parser.add_argument("--language", help="auto, ru, en, ...")
     parser.add_argument("--target", choices=["off", "ru", "en"])
@@ -66,7 +75,7 @@ def options():
         args.target = input(f"Перевести на ru или en [{default}]: ").strip().lower() or default
     if args.settings:
         for key, label in [
-            ("model", "Модель (small / large-v3)"),
+            ("model", "Модель (small / large-v3 / vosk)"),
             ("device", "Устройство (cpu / cuda)"),
             ("language", "Язык (auto, ru, en или код языка)"),
             ("target", "Перевод (off / ru / en)"),
@@ -93,28 +102,13 @@ def options():
         parser.error("track >= 1, width 20..80")
     if not settings["formats"] or not set(settings["formats"]) <= set(FORMATS):
         parser.error("Use --formats srt,vtt,txt,json")
-    if settings["model"] not in ("small", "large-v3") or settings["device"] not in ("cpu", "cuda"):
-        parser.error("Use small / large-v3 and cpu / cuda")
+    if settings["model"] not in FILE_MODELS or settings["device"] not in ("cpu", "cuda"):
+        parser.error("Use small / large-v3 / vosk and cpu / cuda")
     if settings["language"] != "auto":
         from faster_whisper.tokenizer import _LANGUAGE_CODES
         if settings["language"] not in _LANGUAGE_CODES:
             parser.error("Unknown language code")
     return args, settings
-
-
-def load_model(settings):
-    size, device = settings["model"], settings["device"]
-    path = Path("models") / size
-    if not (path / "model.bin").is_file():
-        raise ValueError(f"Модель отсутствует. Запустите install.cmd -Model {size}")
-    bins = (Path(sys.prefix) / "Lib/site-packages/nvidia").glob("*/bin")
-    os.environ["PATH"] = os.pathsep.join([*map(str, bins), os.environ["PATH"]])
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    from faster_whisper import WhisperModel
-
-    print(f"Whisper {size} / {device}", flush=True)
-    return WhisperModel(str(path), device=device, local_files_only=True,
-                        compute_type="float16" if device == "cuda" else "int8")
 
 
 def windows(stream, seconds=60, context=2):
@@ -135,23 +129,15 @@ def windows(stream, seconds=60, context=2):
         start += seconds
 
 
-def words_for_window(model, audio, offset, left, right, language):
-    from faster_whisper.vad import get_speech_timestamps
-
-    if not get_speech_timestamps(audio, min_speech_duration_ms=120):
-        return
-    segments, info = model.transcribe(
-        audio, language=language, word_timestamps=True, condition_on_previous_text=False,
-        vad_filter=True, vad_parameters=dict(min_silence_duration_ms=550, speech_pad_ms=180))
-    for segment in segments:
-        for word in segment.words or []:
-            a = round((offset + word.start) * 1000)
-            b = round((offset + word.end) * 1000)
-            if left * 1000 <= (a + b) / 2 < right * 1000 and word.word.strip():
-                yield a, max(a + 1, b), word.word, info.language
+def words_for_window(model: FileRecognizer, audio, offset, left, right, language):
+    for word in model.words(audio, language):
+        a = round((offset + word.start) * 1000)
+        b = round((offset + word.end) * 1000)
+        if left * 1000 <= (a + b) / 2 < right * 1000 and word.text.strip():
+            yield a, max(a + 1, b), word.text, word.language
 
 
-def transcribe(video, model, settings, duration):
+def transcribe(video, model, settings, duration, translator=NLLB):
     command = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-i", str(video),
                "-map", f"0:a:{settings['track'] - 1}", "-af", "aresample=async=1:first_pts=0",
                "-ar", str(RATE), "-ac", "1", "-f", "s16le", "pipe:1"]
@@ -181,21 +167,21 @@ def transcribe(video, model, settings, duration):
     cues = captions(words, settings["width"])
     metadata = dict(source=video.name, track=settings["track"], language=language,
                     model=settings["model"], duration_ms=round(end * 1000))
-    write_results(video, cues, metadata, settings)
+    write_results(video, cues, metadata, settings, translator)
 
 
-def write_results(video, cues, metadata, settings):
+def write_results(video, cues, metadata, settings, translator=NLLB):
     language, target = metadata["language"], settings["target"]
     variants = []
     if target != "off" and language != target and cues:
         try:
-            translated = translate(cues, language, target, settings["width"])
+            translated = translate(cues, language, target, settings["width"], model_class=translator)
         except (RuntimeError, ValueError, OSError):
             original = export(Path("results"), video, cues, settings["formats"], metadata)
             print(f"Оригинал сохранён: {original.resolve()}")
             raise
         info = dict(metadata, language=target, source_language=language,
-                    translator="NLLB-200-distilled-600M-int8")
+                    translator=translator.name)
         variants.append((f".{target}", translated, info))
         if settings["bilingual"] == "yes":
             dual = [{**a, "text": a["text"] + "\n" + b["text"]}
@@ -209,13 +195,18 @@ def write_results(video, cues, metadata, settings):
 
 def main():
     args, settings = options()
+    return process(args, settings, FILE_MODELS[settings["model"]])
+
+
+def process(args, settings, model_class, translator=NLLB):
     if args.check or args.settings:
-        model = load_model(settings)
-        segments, _ = model.transcribe(np.zeros(RATE, dtype=np.float32), language="en")
-        list(segments)
+        model = model_class(settings)
+        if args.check:
+            model.raw_text(np.zeros(RATE, dtype=np.float32), "en")
         imageio_ffmpeg.get_ffmpeg_exe()
-        save(settings)
-        print("Настройки сохранены.")
+        if args.settings or not CONFIG.exists():
+            save(settings)
+            print("Настройки сохранены.")
         return 0
     videos = args.videos or list(map(Path, choose_files()))
     model = None
@@ -232,9 +223,9 @@ def main():
                     source = detected
                 if not source and cues and args.translate:
                     source = input("Исходный язык (ru, en, ja и т. д.): ").strip().lower()
-                if cues and source not in LANGS:
+                if cues and not source:
                     raise ValueError("Укажите исходный язык, например --language en.")
-                write_results(video, cues, dict(source=video.name, language=source), settings)
+                write_results(video, cues, dict(source=video.name, language=source), settings, translator)
                 if args.save:
                     save(settings)
                 continue
@@ -254,8 +245,8 @@ def main():
                     duration = float((selected.duration + (selected.start_time or 0)) * selected.time_base)
                     duration -= (container.start_time or 0) / av.time_base
             if model is None:
-                model = load_model(settings)
-            transcribe(video, model, settings, duration)
+                model = model_class(settings)
+            transcribe(video, model, settings, duration, translator)
             if args.save:
                 save(settings)
         except (ValueError, OSError, RuntimeError) as error:

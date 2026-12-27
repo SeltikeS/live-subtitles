@@ -73,19 +73,25 @@ class Input:
                 self.peak = max(self.peak, int(np.abs(samples.astype(np.int32)).max()))
                 yield samples
 
-    def meter(self):
+    def level(self):
         db = 20 * np.log10(max(1, self.peak) / 32768)
         self.peak = 0
+        return float(db)
+
+    def meter(self):
+        db = self.level()
         return f"{kind(self.device)} {db:5.1f} dBFS {'#' * max(0, int((db + 60) / 4)):<15}"
 
 
-def capture(audio, sources, seconds, consume, tick=None):
+def capture(audio, sources, seconds, consume, tick=None, ready=None):
     with ExitStack() as stack:
         streams = []
         for source in sources:
             stream = source.open(audio)
             stack.callback(stream.close)
             streams.append(stream)
+        if ready:
+            ready()
         started = last = time.monotonic()
         while not seconds or time.monotonic() - started < seconds:
             for source, stream in zip(sources, streams):

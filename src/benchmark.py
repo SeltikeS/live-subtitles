@@ -1,7 +1,6 @@
 """Local GPU benchmark. Run from the project root."""
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import subprocess as sp
@@ -47,19 +46,13 @@ def recognize(engine, size, wav, language, device="cuda"):
             raise RuntimeError("CUDA backend not confirmed")
         return wav.with_suffix(".txt").read_text(encoding="utf-8").strip()
 
-    bins = list((Path(sys.prefix) / "Lib/site-packages/nvidia").glob("*/bin"))
-    os.environ["PATH"] = os.pathsep.join([*map(str, bins), os.environ["PATH"]])
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    from faster_whisper import WhisperModel
-
-    model = WhisperModel(str(Path("models") / size), device=device,
-                         compute_type="float16" if device == "cuda" else "int8", local_files_only=True)
+    from recognition import Whisper
+    model = Whisper(dict(model=size, device=device))
     import numpy as np
     with wave.open(str(wav)) as stream:
         pcm = stream.readframes(stream.getnframes())
     audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
-    segments, _ = model.transcribe(audio, language=None if language == "auto" else language, beam_size=5)
-    return " ".join(s.text.strip() for s in segments)
+    return model.raw_text(audio, None if language == "auto" else language)
 
 
 def main():

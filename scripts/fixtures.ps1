@@ -1,3 +1,4 @@
+Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force samples | Out-Null
 $ffmpeg = & .venv/Scripts/python -c 'import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())'
