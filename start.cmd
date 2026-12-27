@@ -7,7 +7,7 @@ if not exist ".venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
-".venv\Scripts\python.exe" -X utf8 transcribe.py "%~1"
+".venv\Scripts\python.exe" -X utf8 transcribe.py %*
 set "rc=%errorlevel%"
 pause
 exit /b %rc%
