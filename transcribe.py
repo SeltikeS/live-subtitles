@@ -12,10 +12,12 @@ import imageio_ffmpeg
 import numpy as np
 from subtitles import FORMATS, captions, export
 
+from translation import LANGS, read_cues, translate
+
 CONFIG = Path(".runtime/settings.json")
 RATE = 16000
 DEFAULTS = dict(model="small", device="cpu", language="auto", track=1,
-                formats=list(FORMATS), width=42)
+                formats=list(FORMATS), width=42, target="off", bilingual="yes")
 
 
 def choose_files():
@@ -49,6 +51,9 @@ def options():
     parser.add_argument("--model", choices=["small", "large-v3"])
     parser.add_argument("--device", choices=["cpu", "cuda"])
     parser.add_argument("--language", help="auto, ru, en, ...")
+    parser.add_argument("--target", choices=["off", "ru", "en"])
+    parser.add_argument("--bilingual", choices=["yes", "no"])
+    parser.add_argument("--translate", action="store_true")
     parser.add_argument("--track", type=int, help="Audio track number, starting at 1")
     parser.add_argument("--formats", help="srt,vtt,txt,json")
     parser.add_argument("--width", type=int, help="Characters per line (20-80)")
@@ -56,11 +61,16 @@ def options():
     parser.add_argument("--settings", action="store_true")
     parser.add_argument("--list-tracks", action="store_true")
     args = parser.parse_args()
+    if args.translate and args.target is None:
+        default = settings["target"] if settings["target"] != "off" else "ru"
+        args.target = input(f"Перевести на ru или en [{default}]: ").strip().lower() or default
     if args.settings:
         for key, label in [
             ("model", "Модель (small / large-v3)"),
             ("device", "Устройство (cpu / cuda)"),
             ("language", "Язык (auto, ru, en или код языка)"),
+            ("target", "Перевод (off / ru / en)"),
+            ("bilingual", "Дополнительно создать двуязычные субтитры (yes / no)"),
             ("track", "Номер звуковой дорожки, начиная с 1"),
             ("formats", "Форматы через запятую (srt,vtt,txt,json)"),
             ("width", "Символов в строке (20–80)"),
@@ -77,6 +87,8 @@ def options():
         value = getattr(args, key)
         if value is not None:
             settings[key] = [x.strip() for x in value.split(",")] if key == "formats" else value
+    if settings["target"] not in ("ru", "en", "off") or settings["bilingual"] not in ("yes", "no"):
+        parser.error("Use --target ru/en/off and --bilingual yes/no")
     if settings["track"] < 1 or not 20 <= settings["width"] <= 80:
         parser.error("track >= 1, width 20..80")
     if not settings["formats"] or not set(settings["formats"]) <= set(FORMATS):
@@ -169,7 +181,29 @@ def transcribe(video, model, settings, duration):
     cues = captions(words, settings["width"])
     metadata = dict(source=video.name, track=settings["track"], language=language,
                     model=settings["model"], duration_ms=round(end * 1000))
-    folder = export(Path("results"), video, cues, settings["formats"], metadata)
+    write_results(video, cues, metadata, settings)
+
+
+def write_results(video, cues, metadata, settings):
+    language, target = metadata["language"], settings["target"]
+    variants = []
+    if target != "off" and language != target and cues:
+        try:
+            translated = translate(cues, language, target, settings["width"])
+        except (RuntimeError, ValueError, OSError):
+            original = export(Path("results"), video, cues, settings["formats"], metadata)
+            print(f"Оригинал сохранён: {original.resolve()}")
+            raise
+        info = dict(metadata, language=target, source_language=language,
+                    translator="NLLB-200-distilled-600M-int8")
+        variants.append((f".{target}", translated, info))
+        if settings["bilingual"] == "yes":
+            dual = [{**a, "text": a["text"] + "\n" + b["text"]}
+                    for a, b in zip(cues, translated, strict=True)]
+            variants.append((f".{language}-{target}", dual, dict(info, bilingual=True)))
+    elif target == language:
+        print("Языки совпадают. Сохраняю только оригинал.")
+    folder = export(Path("results"), video, cues, settings["formats"], metadata, variants)
     print(f"{len(cues)} реплик · {language or 'речь не обнаружена'} · {folder.resolve()}")
 
 
@@ -189,6 +223,21 @@ def main():
     for i, video in enumerate(videos, 1):
         try:
             print(f"[{i}/{len(videos)}] {video.name}", flush=True)
+            if video.suffix.lower() in (".srt", ".vtt", ".json"):
+                cues, detected = read_cues(video)
+                if settings["target"] == "off":
+                    raise ValueError("Для перевода укажите --target ru или --target en.")
+                source = settings["language"]
+                if source == "auto":
+                    source = detected
+                if not source and cues and args.translate:
+                    source = input("Исходный язык (ru, en, ja и т. д.): ").strip().lower()
+                if cues and source not in LANGS:
+                    raise ValueError("Укажите исходный язык, например --language en.")
+                write_results(video, cues, dict(source=video.name, language=source), settings)
+                if args.save:
+                    save(settings)
+                continue
             with av.open(str(video)) as container:
                 tracks = container.streams.audio
                 if not tracks:
