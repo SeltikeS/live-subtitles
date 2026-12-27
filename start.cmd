@@ -1,13 +1,10 @@
 @echo off
-setlocal
 cd /d "%~dp0" || exit /b 1
-chcp 65001 >nul
-if not exist ".venv\Scripts\python.exe" (
-    echo Run install.cmd first.
-    pause
-    exit /b 1
-)
-".venv\Scripts\python.exe" -X utf8 transcribe.py %*
-set "rc=%errorlevel%"
+if not exist ".venv\Scripts\pythonw.exe" goto missing
+".venv\Scripts\python.exe" -c "import PySide6.QtWidgets, vosk, pyaudiowpatch" 2>nul || goto missing
+start "" ".venv\Scripts\pythonw.exe" -X utf8 src\desktop.py %*
+exit /b
+:missing
+echo Run install.cmd first.
 pause
-exit /b %rc%
+exit /b 1

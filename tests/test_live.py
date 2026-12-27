@@ -12,7 +12,8 @@ import imageio_ffmpeg
 import numpy as np
 
 from capture import Input
-from live import Console, Decoder, run, model, vosk
+from live import Console, run
+from recognition import VoskStream as Decoder, vosk_decoder
 
 
 class DecoderTests(unittest.TestCase):
@@ -49,7 +50,9 @@ class DecoderTests(unittest.TestCase):
             console.emit("mic", "при", False)
             console.emit("system", "test", True)
             console.emit("mic", "привет", True)
-            console.poll(wait=True)
+            pool.submit(lambda: None).result()
+            console.poll()
+            self.assertFalse(console.pending)
         translate.assert_called_once()
         self.assertIn("[mic → en] Hello", out.getvalue())
 
@@ -84,7 +87,7 @@ class DecoderTests(unittest.TestCase):
     @unittest.skipUnless(Path("models/vosk").exists(), "Requires installed models")
     def test_silence(self):
         emit = Mock()
-        decoder = Decoder(vosk.KaldiRecognizer(model("en"), 16000), emit)
+        decoder = Decoder(vosk_decoder("en"), emit)
         for _ in range(60):
             decoder.feed(bytes(1600))
         decoder.flush()

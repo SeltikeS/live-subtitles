@@ -1,67 +1,19 @@
 """Live, offline, independent Vosk decoders for WASAPI sources."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
-import json
-from pathlib import Path
 import shutil
 import sys
-import time
 
-try:
-    import vosk
-    from capture import capture, choose_sources, kind, pa
-except ImportError:
-    sys.exit("Запустите install-live.cmd для установки компонентов эфира.")
-
-MODELS = json.loads(Path("live-models.json").read_text(encoding="utf-8"))
-vosk.SetLogLevel(-1)
-
-
-@lru_cache(maxsize=2)
-def model(lang):
-    path = Path("models/vosk") / MODELS[lang]["name"]
-    if not (path / "am/final.mdl").is_file():
-        raise ValueError(f"Нет модели {lang}. Запустите install-live.cmd.")
-    return vosk.Model(str(path))
-
-
-class Decoder:
-    def __init__(self, recognizer, emit):
-        self.rec = recognizer
-        self.emit = emit
-        self.partial = ""
-        self.last = None
-
-    def feed(self, pcm):
-        self.last = time.monotonic()
-        if self.rec.AcceptWaveform(pcm):
-            self.finish(self.rec.Result())
-        else:
-            text = json.loads(self.rec.PartialResult())["partial"].strip()
-            if text != self.partial:
-                self.partial = text
-                self.emit(text, False)
-
-    def finish(self, result):
-        text = json.loads(result)["text"].strip()
-        if text or self.partial:
-            self.emit(text, True)
-        self.partial = ""
-        self.last = None
-
-    def flush(self):
-        if self.last is not None:
-            self.finish(self.rec.FinalResult())
-
-    def idle(self, now):
-        # WASAPI loopback may stop delivering samples when playback pauses.
-        if self.last is not None and now - self.last > 0.85:
-            self.flush()
+from capture import capture, choose_sources, kind, pa
+from translation import NLLB, engine
+from recognition import VOSK_LANGUAGES, VoskStream, StreamRecognizer, vosk_decoder
 
 
 class Console:
-    def __init__(self, languages, target, pool):
+    def __init__(self, languages, target, pool, notify=None, translator=NLLB):
+        self.translator = translator
+        self.notify = notify
+        self.serial = dict.fromkeys(languages, 0)
         self.languages = languages
         self.target = target
         self.pool = pool
@@ -76,7 +28,7 @@ class Console:
 
     def draw(self):
         self.clear()
-        if sys.stdout.isatty() and self.previews:
+        if not self.notify and sys.stdout.isatty() and self.previews:
             width = shutil.get_terminal_size().columns - 2
             limit = max(1, width // len(self.previews) - 13)
             line = " | ".join(f"{key}: …{value[-limit:]}" for key, value in self.previews.items())
@@ -84,6 +36,11 @@ class Console:
             print(line[:width], end="", flush=True)
 
     def emit(self, source, text, final):
+        sequence = self.serial[source]
+        if self.notify:
+            self.notify(source, sequence, "final" if final else "partial", text)
+        if final:
+            self.serial[source] += 1
         if final or not text:
             self.previews.pop(source, None)
         else:
@@ -91,29 +48,33 @@ class Console:
         if final and text:
             self.clear()
             lang = self.languages[source]
-            print(f"[{source} · {lang}] {text}", flush=True)
+            if not self.notify:
+                print(f"[{source} · {lang}] {text}", flush=True)
             if self.target not in ("off", lang):
                 from translation import translate
                 if len(self.pending) < 4:
-                    job = self.pool.submit(translate, [{"text": text}], lang, self.target, 80, quiet=True)
-                    self.pending.append((source, job))
+                    job = self.pool.submit(translate, [{"text": text}], lang, self.target, 80, quiet=True, model_class=self.translator)
+                    self.pending.append((source, sequence, job))
                 else:
                     print("Перевод пропущен: очередь заполнена.")
         self.draw()
 
     def poll(self, wait=False):
-        while self.pending and (wait or self.pending[0][1].done()):
-            source, job = self.pending.pop(0)
+        while self.pending and (wait or self.pending[0][-1].done()):
+            source, sequence, job = self.pending.pop(0)
             self.clear()
             try:
                 line = job.result()[0]["text"].replace("\n", " ")
-                print(f"[{source} → {self.target}] {line}", flush=True)
+                if self.notify:
+                    self.notify(source, sequence, "translation", line)
+                else:
+                    print(f"[{source} → {self.target}] {line}", flush=True)
             except Exception as error:
                 print(f"Ошибка перевода: {error}", file=sys.stderr)
             self.draw()
 
 
-def run(audio, inputs, args):
+def run(audio, inputs, args, notify=None, stopping=None, stream_factory=VoskStream.create, translator=NLLB):
     languages = {}
     for item in inputs:
         name = kind(item.device)
@@ -121,7 +82,7 @@ def run(audio, inputs, args):
         if not lang and not args.source:
             lang = input(f"Язык {name} (ru/en) [ru]: ").strip().lower()
         lang = lang or "ru"
-        if lang not in MODELS:
+        if lang not in VOSK_LANGUAGES:
             raise ValueError("Выберите ru или en.")
         languages[name] = lang
     target = args.target
@@ -131,25 +92,30 @@ def run(audio, inputs, args):
     if target not in ("off", "ru", "en"):
         raise ValueError("Выберите off, ru или en.")
     if target != "off" and any(lang != target for lang in languages.values()):
-        from translation import engine
-        engine()
+        engine(translator)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        console = Console(languages, target, pool)
-        decoders = {
-            name: Decoder(vosk.KaldiRecognizer(model(lang), 16000),
+        console = Console(languages, target, pool, notify, translator)
+        decoders: dict[str, StreamRecognizer] = {
+            name: stream_factory(lang,
                           lambda text, final, key=name: console.emit(key, text, final))
             for name, lang in languages.items()
         }
 
         def tick(now):
+            if stopping and stopping():
+                raise KeyboardInterrupt
             for decoder in decoders.values():
                 decoder.idle(now)
             console.poll()
 
-        print("Эфир запущен. Ctrl+C — остановить. Запись отключена.", flush=True)
+        if stopping and stopping():
+            return
+        if not notify:
+            print("Эфир запущен. Ctrl+C — остановить. Запись отключена.", flush=True)
         try:
             capture(audio, inputs, args.seconds,
-                    lambda key, samples: decoders[key].feed(samples.tobytes()), tick=tick)
+                    lambda key, samples: decoders[key].feed(samples.tobytes()), tick=tick,
+                    **({"ready": lambda: notify("", 0, "ready", "")} if notify else {}))
         except KeyboardInterrupt:
             pass
         finally:
@@ -157,7 +123,7 @@ def run(audio, inputs, args):
                 decoder.flush()
             console.poll(wait=True)
             console.clear()
-            for item in inputs:
+            for item in ([] if notify else inputs):
                 print(f"{kind(item.device)}: блоков {item.blocks}, переполнений {item.dropped}")
 
 
@@ -170,13 +136,13 @@ def main():
     parser.add_argument("--seconds", type=int, default=0)
     for name in ("mic", "system"):
         parser.add_argument("--" + name, type=int)
-        parser.add_argument("--" + name + "-language", choices=MODELS)
+        parser.add_argument("--" + name + "-language", choices=VOSK_LANGUAGES)
     args = parser.parse_args()
     if args.seconds < 0:
         parser.error("--seconds >= 0")
     if args.check:
-        for lang in MODELS:
-            vosk.KaldiRecognizer(model(lang), 16000)
+        for lang in VOSK_LANGUAGES:
+            vosk_decoder(lang)
             print(f"Vosk {lang} OK")
         return
     audio = pa.PyAudio()

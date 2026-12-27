@@ -28,39 +28,54 @@ oc:oci_Latn jw:jav_Latn
 """.split())
 
 
-@lru_cache(maxsize=1)
-def engine():
-    import ctranslate2
-    from tokenizers import Tokenizer
+class NLLB:
+    name = "NLLB-200-distilled-600M-int8"
 
-    if not all((MODEL / name).is_file() for name in
-               ("model.bin", "config.json", "tokenizer.json", "shared_vocabulary.txt")):
-        raise ValueError("Для перевода запустите install-translation.cmd")
-    return (ctranslate2.Translator(str(MODEL), device="cpu", compute_type="int8"),
-            Tokenizer.from_file(str(MODEL / "tokenizer.json")))
+    @staticmethod
+    def validate(source, target):
+        if source not in LANGS or target not in LANGS:
+            raise ValueError(f"Недоступный перевод {source} → {target}")
 
+    def __init__(self):
+        import ctranslate2
+        from tokenizers import Tokenizer
 
-def translate(cues, source, target, width, *, quiet=False):
-    if not cues or source == target:
-        return cues
-    if source not in LANGS:
-        raise ValueError(f"Исходный язык {source} не поддерживается. Укажите --language.")
-    model, tokenizer = engine()
-    output = []
-    for pos in range(0, len(cues), 8):
-        batch = cues[pos:pos + 8]
+        if not all((MODEL / name).is_file() for name in
+                   ("model.bin", "config.json", "tokenizer.json", "shared_vocabulary.txt")):
+            raise ValueError("Для перевода установите NLLB на вкладке «Настройки»")
+        self.model = ctranslate2.Translator(str(MODEL), device="cpu", compute_type="int8")
+        self.tokenizer = Tokenizer.from_file(str(MODEL / "tokenizer.json"))
+
+    def batch(self, texts, source, target):
         inputs = []
-        for cue in batch:
-            text = " ".join(cue["text"].split())
-            tokens = tokenizer.encode(text, add_special_tokens=False).tokens
+        for text in texts:
+            tokens = self.tokenizer.encode(text, add_special_tokens=False).tokens
             if len(tokens) > 500:
                 raise ValueError("Разделите реплику длиннее 500 токенов.")
             inputs.append([LANGS[source], *tokens, "</s>"])
-        results = model.translate_batch(inputs, target_prefix=[[LANGS[target]]] * len(inputs),
-                                        beam_size=3, max_decoding_length=512)
-        for cue, result in zip(batch, results, strict=True):
+        results = self.model.translate_batch(inputs, target_prefix=[[LANGS[target]]] * len(inputs),
+                                             beam_size=3, max_decoding_length=512)
+        for result in results:
             pieces = result.hypotheses[0][1:]
-            text = tokenizer.decode([tokenizer.token_to_id(t) for t in pieces]).strip()
+            yield self.tokenizer.decode([self.tokenizer.token_to_id(t) for t in pieces]).strip()
+
+
+@lru_cache(maxsize=2)
+def engine(model_class=NLLB):
+    return model_class()
+
+
+def translate(cues, source, target, width, *, quiet=False, model_class=NLLB):
+    if not cues or source == target:
+        return cues
+    model_class.validate(source, target)
+    model = engine(model_class)
+    output = []
+    for pos in range(0, len(cues), 8):
+        batch = cues[pos:pos + 8]
+        texts = [" ".join(cue["text"].split()) for cue in batch]
+        translated = model.batch(texts, source, target)
+        for cue, text in zip(batch, translated, strict=True):
             if not text:
                 raise ValueError("Модель вернула пустой перевод.")
             output.append({**cue, "text": wrap(text, width)})
