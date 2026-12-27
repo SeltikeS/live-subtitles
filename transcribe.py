@@ -1,64 +1,224 @@
-"""Offline desktop entry point for Faster Whisper."""
+"""Local video transcription on Windows."""
+import argparse
 import json
-from datetime import datetime
+import os
 from pathlib import Path
-import subprocess
+import subprocess as sp
 import sys
-import tempfile
 import time
 
+import av
 import imageio_ffmpeg
-from benchmark import recognize
+import numpy as np
+from subtitles import FORMATS, captions, export
+
+CONFIG = Path(".runtime/settings.json")
+RATE = 16000
+DEFAULTS = dict(model="small", device="cpu", language="auto", track=1,
+                formats=list(FORMATS), width=42)
 
 
-def choose_file():
+def choose_files():
     script = """
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
-    if ($dialog.ShowDialog() -eq 'OK') { Write-Output $dialog.FileName }
+    $dialog.Multiselect = $true
+    if ($dialog.ShowDialog() -eq 'OK') { $dialog.FileNames }
     """
-    return subprocess.check_output(
-        ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
-        encoding="utf-8-sig",
-    ).strip()
+    return sp.check_output(["powershell.exe", "-NoProfile", "-STA", "-Command", script],
+                           encoding="utf-8-sig").splitlines()
+
+
+def save(settings):
+    CONFIG.parent.mkdir(exist_ok=True)
+    temp = CONFIG.with_suffix(".tmp")
+    temp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    temp.replace(CONFIG)
+
+
+def options():
+    settings = DEFAULTS.copy()
+    if CONFIG.exists():
+        settings.update(json.loads(CONFIG.read_text(encoding="utf-8")))
+    elif (Path(sys.prefix) / "Lib/site-packages/nvidia/cublas").exists():
+        settings["device"] = "cuda"
+    parser = argparse.ArgumentParser(description="Live Subtitles")
+    parser.add_argument("videos", nargs="*", type=Path)
+    parser.add_argument("--check", nargs=2, metavar=("MODEL", "DEVICE"))
+    parser.add_argument("--model", choices=["small", "large-v3"])
+    parser.add_argument("--device", choices=["cpu", "cuda"])
+    parser.add_argument("--language", help="auto, ru, en, ...")
+    parser.add_argument("--track", type=int, help="Audio track number, starting at 1")
+    parser.add_argument("--formats", help="srt,vtt,txt,json")
+    parser.add_argument("--width", type=int, help="Characters per line (20-80)")
+    parser.add_argument("--save", action="store_true", help="Save preferences")
+    parser.add_argument("--settings", action="store_true")
+    parser.add_argument("--list-tracks", action="store_true")
+    args = parser.parse_args()
+    if args.settings:
+        for key, label in [
+            ("model", "Модель (small / large-v3)"),
+            ("device", "Устройство (cpu / cuda)"),
+            ("language", "Язык (auto, ru, en или код языка)"),
+            ("track", "Номер звуковой дорожки, начиная с 1"),
+            ("formats", "Форматы через запятую (srt,vtt,txt,json)"),
+            ("width", "Символов в строке (20–80)"),
+        ]:
+            current = settings[key]
+            if key == "formats":
+                current = ",".join(current)
+            value = input(f"{label} [{current}]: ").strip().lower()
+            if value:
+                setattr(args, key, int(value) if key in ("track", "width") else value)
+    if args.check:
+        settings.update(model=args.check[0], device=args.check[1])
+    for key in DEFAULTS:
+        value = getattr(args, key)
+        if value is not None:
+            settings[key] = [x.strip() for x in value.split(",")] if key == "formats" else value
+    if settings["track"] < 1 or not 20 <= settings["width"] <= 80:
+        parser.error("track >= 1, width 20..80")
+    if not settings["formats"] or not set(settings["formats"]) <= set(FORMATS):
+        parser.error("Use --formats srt,vtt,txt,json")
+    if settings["model"] not in ("small", "large-v3") or settings["device"] not in ("cpu", "cuda"):
+        parser.error("Use small / large-v3 and cpu / cuda")
+    if settings["language"] != "auto":
+        from faster_whisper.tokenizer import _LANGUAGE_CODES
+        if settings["language"] not in _LANGUAGE_CODES:
+            parser.error("Unknown language code")
+    return args, settings
+
+
+def load_model(settings):
+    size, device = settings["model"], settings["device"]
+    path = Path("models") / size
+    if not (path / "model.bin").is_file():
+        raise ValueError(f"Модель отсутствует. Запустите install.cmd -Model {size}")
+    bins = (Path(sys.prefix) / "Lib/site-packages/nvidia").glob("*/bin")
+    os.environ["PATH"] = os.pathsep.join([*map(str, bins), os.environ["PATH"]])
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    from faster_whisper import WhisperModel
+
+    print(f"Whisper {size} / {device}", flush=True)
+    return WhisperModel(str(path), device=device, local_files_only=True,
+                        compute_type="float16" if device == "cuda" else "int8")
+
+
+def windows(stream, seconds=60, context=2):
+    # Each window owns a disjoint interval, with context for words at the edges.
+    step, pad = seconds * RATE * 2, context * RATE * 2
+    tail = b""
+    start = 0
+    data = stream.read(step + pad)
+    while data:
+        final = len(data) < step + pad
+        end = start + (len(data) / (2 * RATE) if final else seconds)
+        yield np.frombuffer(tail + data, dtype="<i2").astype(np.float32) / 32768, (
+            start - len(tail) / (2 * RATE)), start, end, final
+        if final:
+            break
+        tail = data[step - pad:step]
+        data = data[step:] + stream.read(step)
+        start += seconds
+
+
+def words_for_window(model, audio, offset, left, right, language):
+    from faster_whisper.vad import get_speech_timestamps
+
+    if not get_speech_timestamps(audio, min_speech_duration_ms=120):
+        return
+    segments, info = model.transcribe(
+        audio, language=language, word_timestamps=True, condition_on_previous_text=False,
+        vad_filter=True, vad_parameters=dict(min_silence_duration_ms=550, speech_pad_ms=180))
+    for segment in segments:
+        for word in segment.words or []:
+            a = round((offset + word.start) * 1000)
+            b = round((offset + word.end) * 1000)
+            if left * 1000 <= (a + b) / 2 < right * 1000 and word.word.strip():
+                yield a, max(a + 1, b), word.word, info.language
+
+
+def transcribe(video, model, settings, duration):
+    command = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-i", str(video),
+               "-map", f"0:a:{settings['track'] - 1}", "-af", "aresample=async=1:first_pts=0",
+               "-ar", str(RATE), "-ac", "1", "-f", "s16le", "pipe:1"]
+    words = []
+    language = None if settings["language"] == "auto" else settings["language"]
+    started = time.monotonic()
+    with sp.Popen(command, stdout=sp.PIPE) as proc:
+        try:
+            end = 0
+            for audio, offset, left, end, final in windows(proc.stdout):
+                for a, b, text, detected in words_for_window(model, audio, offset, left, end, language):
+                    language = detected
+                    if words and a < words[-1][1] and text.strip() == words[-1][2].strip():
+                        continue
+                    words.append((a, b, text))
+                elapsed = time.monotonic() - started
+                if final:
+                    duration = end
+                eta = max(0, duration - end) * elapsed / end
+                progress = f"{min(100, end / duration * 100):.0f}% · осталось ~{eta:.0f} с" if duration else ""
+                print(f"Обработано {end:.1f} с {progress}", flush=True)
+            if proc.wait() or not end:
+                raise ValueError("Не удалось прочитать звуковую дорожку")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    cues = captions(words, settings["width"])
+    metadata = dict(source=video.name, track=settings["track"], language=language,
+                    model=settings["model"], duration_ms=round(end * 1000))
+    folder = export(Path("results"), video, cues, settings["formats"], metadata)
+    print(f"{len(cues)} реплик · {language or 'речь не обнаружена'} · {folder.resolve()}")
 
 
 def main():
-    config = Path(".runtime/settings.json")
-    check = sys.argv[1:2] == ["--check"]
-    if check:
-        size, device = sys.argv[2:]
-        source = ["-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1"]
-    else:
-        if config.exists():
-            settings = json.loads(config.read_text(encoding="utf-8"))
-            size, device = settings["model"], settings["device"]
-        else:
-            size, device = "small", "cpu"
-        name = (sys.argv[1] if len(sys.argv) > 1 else "") or choose_file()
-        if not name:
-            return
-        video = Path(name)
-        source = ["-i", str(video), "-map", "0:a:0"]
-
-    print(f"Whisper {size} / {device}", flush=True)
-    start = time.perf_counter()
-    with tempfile.TemporaryDirectory() as folder:
-        wav = Path(folder) / "audio.wav"
-        subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin",
-                        *source, "-ar", "16000", "-ac", "1", wav], check=True)
-        text = recognize("faster", size, wav, "auto", device=device)
-    if check:
-        config.write_text(json.dumps(dict(model=size, device=device)), encoding="utf-8")
-        return
-    folder = Path("results")
-    folder.mkdir(exist_ok=True)
-    output = folder / f"{video.stem}-{datetime.now():%Y%m%d-%H%M%S-%f}.txt"
-    output.write_text(text + "\n", encoding="utf-8")
-    print(text or "Речь не обнаружена.")
-    print(f"Время: {time.perf_counter() - start:.2f} с. Файл: {output.resolve()}")
+    args, settings = options()
+    if args.check or args.settings:
+        model = load_model(settings)
+        segments, _ = model.transcribe(np.zeros(RATE, dtype=np.float32), language="en")
+        list(segments)
+        imageio_ffmpeg.get_ffmpeg_exe()
+        save(settings)
+        print("Настройки сохранены.")
+        return 0
+    videos = args.videos or list(map(Path, choose_files()))
+    model = None
+    failed = False
+    for i, video in enumerate(videos, 1):
+        try:
+            print(f"[{i}/{len(videos)}] {video.name}", flush=True)
+            with av.open(str(video)) as container:
+                tracks = container.streams.audio
+                if not tracks:
+                    raise ValueError("В файле нет аудиодорожек")
+                for n, s in enumerate(tracks, 1):
+                    print(n, s.codec_context.name, s.metadata.get("language", ""), s.metadata.get("title", ""))
+                duration = (container.duration or 0) / av.time_base
+                if args.list_tracks:
+                    continue
+                if settings["track"] > len(tracks):
+                    raise ValueError("Нет такой дорожки. Укажите --track N")
+                selected = tracks[settings["track"] - 1]
+                if selected.duration:
+                    duration = float((selected.duration + (selected.start_time or 0)) * selected.time_base)
+                    duration -= (container.start_time or 0) / av.time_base
+            if model is None:
+                model = load_model(settings)
+            transcribe(video, model, settings, duration)
+            if args.save:
+                save(settings)
+        except (ValueError, OSError, RuntimeError) as error:
+            failed = True
+            print(f"Ошибка: {error}", file=sys.stderr)
+    return int(failed)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit("Обработка отменена.")
+    except (ValueError, OSError, RuntimeError) as error:
+        sys.exit(str(error))
