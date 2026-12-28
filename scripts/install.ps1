@@ -1,7 +1,7 @@
 param(
     [ValidateSet('auto','cpu','cuda')][string]$Device='auto',
     [ValidateSet('small','large-v3')][string]$Model='small',
-    [ValidateSet('small','large-v3','nllb','gigaam','gigaam-cuda')][string]$Download,
+    [ValidateSet('small','large-v3','nllb','gigaam','gigaam-cuda','punctuation')][string]$Download,
     [switch]$Translation
 )
 $ErrorActionPreference='Stop'
@@ -32,6 +32,10 @@ function Install-Weights([string]$name) {
             $manifest.files | Add-Member -NotePropertyName 'v3_e2e_ctc.onnx' -NotePropertyValue $manifest.cuda
             $name = 'gigaam'
         }
+    } elseif ($name -eq 'punctuation') {
+        $manifest = Get-Content -Raw config/punctuation.json | ConvertFrom-Json
+        $repo = $manifest.repo
+        New-Item -ItemType Directory -Force models/punctuation/onnx | Out-Null
     } elseif ($name -eq 'nllb') {
         Write-Host 'NLLB-200 INT8 (~643 MB). CC BY-NC 4.0, non-commercial use only.'
         $manifest = Get-Content -Raw config/translation-model.json | ConvertFrom-Json
@@ -87,10 +91,10 @@ if ($LASTEXITCODE) {throw 'Model check failed'}
 
 Install-Weights $Model
 if ($Translation) {Install-Weights 'nllb'}
-& $python -X utf8 src/transcribe.py --check $Model $Device
+& $python -X utf8 src/transcribe.py --init-settings --check $Model $Device
 if ($LASTEXITCODE -and $automatic -and $Device -eq 'cuda') {
     Write-Warning 'CUDA check failed. Switching to CPU.'
-    & $python -X utf8 src/transcribe.py --check $Model cpu
+    & $python -X utf8 src/transcribe.py --init-settings --check $Model cpu
 }
 if ($LASTEXITCODE) {throw 'Model check failed. Try install.cmd -Device cpu'}
 & $python -X utf8 src/desktop.py --check

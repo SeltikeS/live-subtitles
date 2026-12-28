@@ -12,6 +12,8 @@ import wave
 
 import imageio_ffmpeg
 
+from speech.options import ComputeDevice, SpeechModel
+
 
 def wer(reference, actual):
     def words(text):
@@ -34,7 +36,7 @@ def gpu_memory():
                                 "--format=csv,noheader,nounits"]))
 
 
-def recognize(engine, size, wav, language, device="cuda"):
+def recognize(engine, size, wav, language, device=ComputeDevice.CUDA.value):
     if engine == "cpp":
         cli = next(Path(".tools").rglob("whisper-cli.exe"))
         result = sp.run([cli, "-m", f"models/ggml-{size}.bin", "-f", wav,
@@ -46,7 +48,7 @@ def recognize(engine, size, wav, language, device="cuda"):
             raise RuntimeError("CUDA backend not confirmed")
         return wav.with_suffix(".txt").read_text(encoding="utf-8").strip()
 
-    from recognition import Whisper
+    from speech.whisper import Whisper
     model = Whisper(dict(model=size, device=device))
     import numpy as np
     with wave.open(str(wav)) as stream:
@@ -60,7 +62,7 @@ def main():
     parser.add_argument("video", type=Path)
     parser.add_argument("lang")
     parser.add_argument("engine", choices=["cpp", "faster"])
-    parser.add_argument("size", choices=["small", "large-v3"])
+    parser.add_argument("size", choices=[SpeechModel.WHISPER_SMALL.value, SpeechModel.WHISPER_LARGE_V3.value])
     parser.add_argument("--reference", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:

@@ -4,8 +4,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from subtitles import FORMATS, captions, export, render, stamp
-from transcribe import RATE, windows
+from captions.subtitles import FORMATS, captions, export, render, stamp
+from video.audio import RATE, windows
 
 
 class SubtitleTests(unittest.TestCase):

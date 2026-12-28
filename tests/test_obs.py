@@ -7,8 +7,8 @@ from urllib.error import HTTPError
 
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
-from obs_panel import ObsPanel
-from obs_server import BrowserSource
+from ui.obs import ObsPanel
+from obs.server import BrowserSource
 
 
 class SourceTests(unittest.TestCase):
@@ -75,7 +75,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(len(self.lines()), 1)
         self.send("partial", "новая", 4)
         self.assertEqual([x["text"] for x in self.lines()], ["новая"])
-        self.panel.expire("mic")
+        self.panel.rows.expire("mic")
         self.assertFalse(self.lines())
         self.send("final", "ещё", 5)
         self.panel.fields["mic"].setChecked(False)
@@ -115,7 +115,7 @@ class PanelTests(unittest.TestCase):
         self.send("partial", "Раз")
         self.send("final", "Два", key="system")
         self.assertEqual(len(self.lines()), 2)
-        self.panel.expire("mic")
+        self.panel.rows.expire("mic")
         self.assertEqual(self.lines()[0]["text"], "Два")
         self.panel.show_example()
         self.assertEqual(self.lines()[0]["label"], "Тест OBS")

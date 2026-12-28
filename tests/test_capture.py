@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from capture import Input, capture, select
+from streaming.capture import Input, capture, select
 
 
 def device(loop=False, rate=48000, channels=2):
@@ -51,7 +51,7 @@ class CaptureTests(unittest.TestCase):
             source.callback(np.full((2400, source.channels), value, np.int16).tobytes(),
                             2400, None, 0)
         levels = {}
-        with patch("capture.time.monotonic", side_effect=[0, 0, 0, 2]):
+        with patch("streaming.capture.time.monotonic", side_effect=[0, 0, 0, 2]):
             capture(audio, [mic, system], 1,
                     lambda channel, samples: levels.update({channel: round(samples.mean())}))
         self.assertEqual(levels, {"mic": 3000, "system": 500})
