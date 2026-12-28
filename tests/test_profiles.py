@@ -4,8 +4,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from profiles import resolve, decoder_options
-from transcribe import DEFAULTS, parse_options, wait_for_live
+from speech.profiles import resolve, decoder_options
+from video.settings import DEFAULTS
+from video.pipeline import wait_for_live
+from transcribe import parse_options
 
 
 class ProfileTests(unittest.TestCase):
@@ -14,7 +16,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(resolve(old), old)
         self.assertEqual(decoder_options(old), (5, 0))
 
-    @patch("profiles.cuda_available", return_value=True)
+    @patch("speech.profiles.cuda_available", return_value=True)
     def test_eco_never_queries_gpu(self, probe):
         settings = resolve(dict(DEFAULTS, profile="eco", device="cuda"))
         self.assertEqual(settings["device"], "cpu")
@@ -23,7 +25,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_presets(self):
         for gpu in (True, False):
-            with patch("profiles.cuda_available", return_value=gpu):
+            with patch("speech.profiles.cuda_available", return_value=gpu):
                 for key, model in [("balanced", "small"), ("quality", "large-v3")]:
                     settings = resolve(dict(DEFAULTS, profile=key))
                     self.assertEqual(settings["model"], model)
@@ -39,12 +41,13 @@ class ProfileTests(unittest.TestCase):
             marker = Path(tmp) / "paused"
             self.assertEqual(wait_for_live(marker), 0)
             marker.touch()
-            with patch("transcribe.time.sleep", side_effect=lambda _: marker.unlink()) as sleep:
+            with patch("video.pipeline.time.sleep", side_effect=lambda _: marker.unlink()) as sleep:
                 wait_for_live(marker)
             sleep.assert_called_once()
 
     def test_desktop_arguments(self):
-        from desktop import QApplication, Window
+        from PySide6.QtWidgets import QApplication
+        from ui.window import Window
         app = QApplication.instance() or QApplication([])
         window = Window(scan=False)
         settings = window.settings

@@ -1,0 +1,11 @@
+{
+  "repo": "Horizon-Labs/multilingual-punctuation-truecase-small",
+  "revision": "7659418dcd2c0e44ecc6da3ea92e8443e3cf0f85",
+  "files": {
+    "tokenizer.json": "f34b44a6dc8a0eef651bfa10e8325057530152606a69d9c3b6ae02efb1558f0a",
+    "onnx/model_quantized.onnx": "a732af171c17413f709d2a37550353cb92d0f07412fc5b7ed0cf7e34efa1ec57",
+    "config.json": "968fa6c797aa9048264d6be3765d462efa27639df5d6a580aef3e8bb187d60dc",
+    "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "NOTICE": "d3a1a3e7aaac4402bd8f57952326aa8c7b62fdc9724ec83f604cc70afa8e02d7"
+  }
+}

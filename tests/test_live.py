@@ -1,4 +1,3 @@
-from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import io
@@ -11,18 +10,58 @@ from unittest.mock import Mock, patch
 import imageio_ffmpeg
 import numpy as np
 
-from capture import Input
-from live import Console, run
-from live_models import stream_factory_for
-from recognition import VoskStream as Decoder, vosk_decoder
+from streaming.capture import Input
+from streaming.session import Console, LiveOptions, run
+from streaming.models import stream_factory_for
+from speech.contracts import DetectedSpeech
+from speech.punctuation import format_words
+from speech.vosk import VoskStream as Decoder, vosk_decoder
 
 
 class ModelTests(unittest.TestCase):
+    def test_missing_channel_language_rejected_before_capture(self):
+        audio_input = Input(dict(isLoopbackDevice=True, maxInputChannels=1, defaultSampleRate=16000))
+        with self.assertRaisesRegex(ValueError, "каждого"):
+            run(None, [audio_input], LiveOptions({"mic": "ru"}))
+
+    def test_punctuation_preserves_word_content(self):
+        labels = {6: ",|Cap", 10: "0|lower", 15: "?|lower"}
+        self.assertEqual(format_words("привет как дела", labels), "Привет, как дела?")
+
+    @patch("streaming.models.LiveWhisper")
+    def test_warmup_does_not_publish(self, model):
+        with ThreadPoolExecutor(1) as pool:
+            make = stream_factory_for("small", ["auto"], pool, warmup=True)
+            emit = Mock()
+            make("auto", emit).flush()
+            emit.assert_not_called()
+            model.return_value.recognize.assert_called_once()
+
+    @patch("captions.translation.translate", return_value=[{"text": "Привет"}])
+    def test_auto_language_translation(self, translate):
+        with ThreadPoolExecutor(1) as pool:
+            notify = Mock()
+            console = Console({"mic": "auto"}, "ru", pool, notify)
+            console.emit("mic", DetectedSpeech("He", "en"), False)
+            console.emit("mic", DetectedSpeech("Hello", "en"), True)
+            console.poll(wait=True)
+            console.emit("mic", DetectedSpeech("Привет", "ru"), True)
+            translate.assert_called_once()
+            self.assertEqual(translate.call_args.args[1:3], ("en", "ru"))
+            notify.assert_any_call("mic", 0, "translation", "Привет")
+            notify.assert_any_call("mic", 1, "language", "ru")
+
+    def test_auto_only_for_whisper(self):
+        for model in ("vosk", "gigaam", "gigaam-cuda"):
+            with self.assertRaisesRegex(ValueError, "Whisper"):
+                stream_factory_for(model, ["auto"], None)
+
+
     def test_russian_only(self):
         with self.assertRaisesRegex(ValueError, "русский"):
             stream_factory_for("gigaam", ["ru", "en"], None)
 
-    @patch("live_models.LiveWhisper")
+    @patch("streaming.models.LiveWhisper")
     def test_shared_whisper_independent_channels(self, model):
         model.return_value.recognize.side_effect = lambda samples, lang: lang + "!"
         with ThreadPoolExecutor(1) as pool:
@@ -39,7 +78,7 @@ class ModelTests(unittest.TestCase):
         mic.assert_called_once_with("ru!", True)
         system.assert_called_once_with("en!", True)
 
-    @patch("live_models.GigaAM")
+    @patch("streaming.models.GigaAM")
     def test_loopback_idle_and_silence(self, model):
         model.return_value.recognize.return_value = "Привет, мир!"
         with ThreadPoolExecutor(1) as pool:
@@ -54,6 +93,52 @@ class ModelTests(unittest.TestCase):
             stream.idle(stream.last + 1)
             stream.flush()
             emit.assert_called_once_with("Привет, мир!", True)
+
+
+class DraftTests(unittest.TestCase):
+    def setUp(self):
+        from streaming.phrases import PhraseStream
+        self.pool = ThreadPoolExecutor(1)
+        self.addCleanup(self.pool.shutdown)
+        self.model = Mock()
+        self.events = []
+        self.stream = PhraseStream(self.model, self.pool, "ru",
+                                   lambda *event: self.events.append(event))
+        self.stream.detect = lambda data, options: [dict(start=0, end=len(data))]
+
+    def test_revision_and_final(self):
+        self.model.recognize.side_effect = ["начало", "начало", "Начало речи."]
+        for _ in range(2):
+            self.stream.feed(bytes(38400))
+            self.stream.poll(wait=True)
+        self.stream.flush()
+        self.stream.flush()
+        self.assertEqual(self.events, [("начало", False), ("Начало речи.", True)])
+
+    def test_empty_final_clears_draft(self):
+        self.model.recognize.side_effect = ["черновик", ""]
+        self.stream.feed(bytes(38400))
+        self.stream.poll(wait=True)
+        self.stream.flush()
+        self.assertEqual(self.events, [("черновик", False), ("", True)])
+
+    def test_no_draft_after_final(self):
+        self.model.recognize.return_value = "текст"
+        self.stream.feed(bytes(38400))
+        self.stream.flush()
+        self.stream.poll(wait=True)
+        self.assertEqual(self.events, [("текст", True)])
+
+    def test_long_speech_splits_in_quiet_gap_without_losing_samples(self):
+        self.model.recognize.return_value = "фраза"
+        audio = np.full(96000, 2000, dtype="<i2")
+        audio[84000:86400] = 0
+        self.stream.feed(audio.tobytes())
+        self.stream.flush()
+        chunks = [call.args[0] for call in self.model.recognize.call_args_list]
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(84000 <= len(chunks[0]) <= 86400)
+        np.testing.assert_array_equal(np.concatenate(chunks), audio / 32768)
 
 
 class DecoderTests(unittest.TestCase):
@@ -122,7 +207,7 @@ class DecoderTests(unittest.TestCase):
         emit.assert_called_with("Hello!", True)
         recognizer.FinalResult.assert_called_once()
 
-    @patch("translation.translate", return_value=[{"text": "Hello"}])
+    @patch("captions.translation.translate", return_value=[{"text": "Hello"}])
     def test_translate_final_only(self, translate):
         with ThreadPoolExecutor(1) as pool, redirect_stdout(io.StringIO()) as out:
             console = Console({"mic": "ru", "system": "en"}, "en", pool)
@@ -151,17 +236,16 @@ class DecoderTests(unittest.TestCase):
                         consume(key, data[i:i+800])
                 tick(0)
 
-        args = Namespace(mic_language="ru", system_language="en", target="off",
-                         source="both", seconds=0)
+        options = LiveOptions({"mic": "ru", "system": "en"})
         inputs = [Input(dict(isLoopbackDevice=loop, maxInputChannels=1, defaultSampleRate=16000))
                   for loop in (False, True)]
-        with patch("live.capture", simulate), redirect_stdout(io.StringIO()) as out:
-            run(None, inputs, args)
+        with patch("streaming.session.capture", simulate), redirect_stdout(io.StringIO()) as out:
+            run(None, inputs, options)
         lines = out.getvalue()
         self.assertGreaterEqual(lines.count("[mic · ru]"), 2, lines)
         self.assertGreaterEqual(lines.count("[system · en]"), 2, lines)
-        self.assertIn("сегодня", lines)
-        self.assertIn("river", lines)
+        self.assertIn("сегодня", lines.lower())
+        self.assertIn("river", lines.lower())
 
     @unittest.skipUnless(Path("models/vosk").exists(), "Requires installed models")
     def test_silence(self):

@@ -4,9 +4,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from subtitles import render
-from transcribe import DEFAULTS, write_results
-from translation import read_cues, translate
+from captions.subtitles import render
+from video.settings import DEFAULTS
+from video.pipeline import VideoBatch
+from captions.reader import read_cues
+from captions.translation import translate
 
 
 class TranslationTests(unittest.TestCase):
@@ -16,6 +18,7 @@ class TranslationTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.cues = [dict(start_ms=3600001, end_ms=3601789, text="Hello!")]
         self.meta = {"language": "en"}
+        self.batch = VideoBatch(dict(DEFAULTS, target="ru"), None, output_dir=self.root)
 
     def test_roundtrip(self):
         for kind in ("srt", "vtt", "json"):
@@ -43,18 +46,17 @@ class TranslationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             translate(self.cues, "unknown", "en", 42)
 
-    @patch("transcribe.translate")
+    @patch("video.pipeline.translate")
     def test_bilingual(self, mock):
         mock.return_value = [dict(self.cues[0], text="Привет!")]
-        with patch("transcribe.Path", return_value=self.root):
-            write_results(Path("a.srt"), self.cues, self.meta, dict(DEFAULTS, target="ru"))
+        self.batch.write_results(Path("a.srt"), self.cues, self.meta)
         for suffix, expected in (("", "Hello!"), (".ru", "Привет!"), (".en-ru", "Hello!\nПривет!")):
             path = self.root / "a" / f"a{suffix}.json"
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["cues"],
                              [dict(self.cues[0], text=expected)])
 
-    @patch("transcribe.translate", side_effect=ValueError("missing"))
+    @patch("video.pipeline.translate", side_effect=ValueError("missing"))
     def test_preserve_original_on_failure(self, mock):
-        with patch("transcribe.Path", return_value=self.root), self.assertRaises(ValueError):
-            write_results(Path("a.srt"), self.cues, self.meta, dict(DEFAULTS, target="ru"))
+        with self.assertRaises(ValueError):
+            self.batch.write_results(Path("a.srt"), self.cues, self.meta)
         self.assertEqual(read_cues(self.root / "a/a.srt")[0], self.cues)

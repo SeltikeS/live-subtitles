@@ -6,7 +6,9 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QSpinBox, QVBoxLayout, QWidget)
 
-from obs_server import BrowserSource
+from obs.server import BrowserSource
+from .rows import CaptionRows
+from .widgets import NAMES
 
 
 class ObsPanel(QWidget):
@@ -18,8 +20,8 @@ class ObsPanel(QWidget):
         self.style_values = style
         self.server = None
         self.key = store.value("obs/key") or token_urlsafe(18)
-        self.rows = {}
-        self.timers = {}
+        self.rows = CaptionRows(self)
+        self.rows.changed.connect(self.publish)
         self.demo = QTimer(self)
         self.demo.setSingleShot(True)
         self.demo.timeout.connect(self.publish)
@@ -144,11 +146,8 @@ class ObsPanel(QWidget):
         self.reset_controls()
 
     def clear(self):
-        self.rows.clear()
         self.demo.stop()
-        for timer in self.timers.values():
-            timer.stop()
-        self.publish()
+        self.rows.clear()
 
     def show_example(self):
         self.demo.start(5000)
@@ -159,53 +158,24 @@ class ObsPanel(QWidget):
             return
         if stage == "partial" and not self.fields["partial"].isChecked():
             return
-        if stage == "translation":
-            if source not in self.rows or self.rows[source][0] != seq:
-                return
-            original = self.rows[source][1]
-            self.rows[source] = (seq, original, text, stage)
-        elif text:
-            self.rows[source] = (seq, text, text if target == language else "", stage)
-        elif source in self.rows and self.rows[source][0] == seq:
-            self.expire(source)
-            return
-        else:
-            return
-        if self.theme.currentData() == "console":
-            self.rows[source] = self.rows.pop(source)
-        if source not in self.timers:
-            timer = self.timers[source] = QTimer(self)
-            timer.setSingleShot(True)
-            timer.timeout.connect(lambda: self.expire(source))
-        self.timers[source].start(self.style_values()[3] * 1000)
-        self.publish()
-
-    def expire(self, source):
-        self.rows.pop(source, None)
-        self.publish()
+        self.rows.receive(source, seq, stage, text, self.style_values()[3], target == language)
 
     def publish(self):
         if not self.server:
             return
         console = self.theme.currentData() == "console"
-        names = {"mic": "Микрофон", "system": "Система"}
-        for source in names:
-            if not self.fields[source].isChecked():
-                self.rows.pop(source, None)
-            elif source in self.rows and self.rows[source][3] == "partial" and not self.fields["partial"].isChecked():
-                self.rows.pop(source)
-        entries = self.rows.items() if console else ((s, self.rows[s]) for s in names if s in self.rows)
+        for source, row in list(self.rows.items()):
+            if not self.fields[source].isChecked() or (row.partial and not self.fields["partial"].isChecked()):
+                self.rows.discard(source)
         lines = []
         mode = self.mode.currentIndex()
-        for source, (seq, original, translation, _) in entries:
-            text = translation if mode == 2 else original
-            if mode == 0 and translation and translation != original:
-                text += "\n" + translation
+        for source, row in self.rows.items(None if console else NAMES):
+            text = (row.combined(), row.original, row.translation)[mode]
             if text:
-                label = names[source] if self.fields["labels"].isChecked() else ""
+                label = NAMES[source] if self.fields["labels"].isChecked() else ""
                 line = dict(label=label, text=text)
                 if console:
-                    line["utterance"] = f"{source}-{seq}"
+                    line["utterance"] = f"{source}-{row.sequence}"
                 lines.append(line)
         if self.demo.isActive():
             sample = "Субтитры в реальном времени"

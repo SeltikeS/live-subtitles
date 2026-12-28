@@ -8,6 +8,8 @@ import threading
 import time
 
 from benchmark import gpu_memory, wer
+from speech.options import ComputeDevice, SpeechModel
+from speech.profiles import PROFILES, ProfileType
 
 
 def measure(flags):
@@ -55,6 +57,9 @@ def measure(flags):
 
 
 if __name__ == "__main__":
-    for name in sys.argv[1:] or ["eco", "balanced", "quality"]:
-        flags = ["--model", "small", "--device", "cuda"] if name == "manual" else ["--profile", name]
+    for name in sys.argv[1:] or [profile.value for profile in PROFILES]:
+        if name == ProfileType.MANUAL:
+            flags = ["--model", SpeechModel.WHISPER_SMALL.value, "--device", ComputeDevice.CUDA.value]
+        else:
+            flags = ["--profile", name]
         print(json.dumps(measure(flags)), flush=True)

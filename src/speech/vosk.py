@@ -1,65 +1,12 @@
-"""Model adapters. File recognition returns words relative to a 16 kHz window."""
-from dataclasses import dataclass
+"""Vosk adapters for files and for incremental PCM input."""
 from functools import lru_cache
 import json
-import os
 from pathlib import Path
-import sys
 import time
-from typing import Iterable, Protocol
 
 import numpy as np
-from profiles import decoder_options
 
-
-@dataclass(frozen=True)
-class Word:
-    start: float
-    end: float
-    text: str
-    language: str
-
-
-class FileRecognizer(Protocol):
-    def words(self, audio: np.ndarray, language: str | None) -> Iterable[Word]: ...
-
-
-class StreamRecognizer(Protocol):
-    def feed(self, pcm: bytes) -> None: ...
-    def idle(self, now: float) -> None: ...
-    def flush(self) -> None: ...
-
-
-class Whisper:
-    def __init__(self, settings):
-        size, device = settings["model"], settings["device"]
-        path = Path("models") / size
-        if not (path / "model.bin").is_file():
-            raise ValueError(f"Модель отсутствует. Запустите install.cmd -Model {size}")
-        bins = (Path(sys.prefix) / "Lib/site-packages/nvidia").glob("*/bin")
-        os.environ["PATH"] = os.pathsep.join([*map(str, bins), os.environ["PATH"]])
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        from faster_whisper import WhisperModel
-
-        print(f"Whisper {size} / {device}", file=sys.stderr)
-        self.beam, threads = decoder_options(settings)
-        self.backend = WhisperModel(str(path), device=device, local_files_only=True,
-                                    cpu_threads=threads,
-                                    compute_type="float16" if device == "cuda" else "int8")
-
-    def words(self, audio, language):
-        if not audio.any():
-            return
-        segments, info = self.backend.transcribe(
-            audio, language=language, beam_size=self.beam, word_timestamps=True, condition_on_previous_text=False,
-            vad_filter=True, vad_parameters=dict(min_speech_duration_ms=120, min_silence_duration_ms=550, speech_pad_ms=180))
-        for segment in segments:
-            for word in segment.words or []:
-                yield Word(word.start, word.end, word.word, info.language)
-
-    def raw_text(self, audio, language):
-        segments, _ = self.backend.transcribe(audio, language=language, beam_size=5)
-        return " ".join(s.text.strip() for s in segments)
+from .contracts import FileRecognizer, Word
 
 
 VOSK_LANGUAGES = json.loads(Path("config/live-models.json").read_text(encoding="utf-8"))
@@ -82,7 +29,7 @@ def vosk_decoder(lang):
     return vosk.KaldiRecognizer(vosk_model(lang), 16000)
 
 
-class VoskFile:
+class VoskFile(FileRecognizer):
     def __init__(self, settings):
         self.lang = settings["language"]
         vosk_model(self.lang)
@@ -99,9 +46,6 @@ class VoskFile:
     def unpack(self, result):
         for item in json.loads(result).get("result", []):
             yield Word(item["start"], item["end"], " " + item["word"], self.lang)
-
-
-FILE_MODELS = {"small": Whisper, "large-v3": Whisper, "vosk": VoskFile}
 
 
 class VoskStream:
