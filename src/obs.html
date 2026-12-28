@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Live Subtitles · OBS</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:transparent; color:white; overflow:hidden;
+       font:600 36px/1.26 "Segoe UI",sans-serif; text-align:center }
+main { position:absolute; inset:3% 4% 5%; display:flex; flex-direction:column;
+       align-items:center; justify-content:flex-end; gap:.3em }
+section { max-width:100%; white-space:nowrap; overflow:hidden;
+          padding:.28em .66em; border-radius:.4em; text-shadow:0 2px 5px #000;
+          background:var(--panel) }
+.caption { white-space:nowrap; overflow:hidden }
+small { color:#78f3dc; font-size:.65em; margin-right:.6em; vertical-align:middle }
+#terminal { position:absolute; bottom:0; left:0; width:100%; overflow:hidden;
+    display:flex; align-items:center; gap:.45em; padding:.48em .76em;
+    border-top:2px solid #39ff98; border-bottom:1px solid #0b976a;
+    background:rgba(0,12,10,var(--opacity)); text-align:left;
+    font:400 32px/1.26 "JetBrains Mono","Cascadia Mono",Consolas,"Courier New",monospace; color:#98ffab;
+    box-shadow:inset 0 1px 14px #22ffad20; }
+#terminal[hidden] {display:none}
+#bits, #terminal::after {position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#terminal::after { content:""; background:repeating-linear-gradient(transparent 0 2px,#001b151c 2px 3px) }
+#prompt { position:relative; flex:none; width:1.04em; height:1em;
+    filter:drop-shadow(0 0 .11em #00f5c480) }
+#rail { position:relative; flex:1; min-width:0; white-space:pre; overflow:hidden;
+    text-shadow:0 0 6px #00ff7150, 0 1px 2px black; }
+#cursor { display:inline-block; width:.53em; height:1em; margin-left:.15em;
+    vertical-align:-.13em; background:#6bff92; box-shadow:0 0 9px #35ff90a0;
+    animation:blink 1s steps(1) infinite }
+@keyframes blink {50% {opacity:.08}}
+@media (prefers-reduced-motion:reduce) {#cursor {animation:none}}
+</style>
+<main></main>
+<div id="terminal" hidden><canvas id="bits"></canvas><svg id="prompt" viewBox="0 0 26 24" fill="none" stroke-width="3.3" aria-hidden="true">
+<path stroke="#13bfa8" d="M3 4l8 8-8 8"/><path stroke="#56ffcf" d="M13 4l8 8-8 8"/></svg>
+<div id="rail"><span id="output"></span><i id="cursor"></i></div></div>
+<script>
+const main = document.querySelector("main");
+let frame;
+const terminal = document.querySelector("#terminal");
+const output = document.querySelector("#output");
+const rail = document.querySelector("#rail");
+const bits = document.querySelector("#bits");
+let utterance = "", typed = "", target = "", timer = 0;
+const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : null;
+function chars(text) {
+    return segmenter ? Array.from(segmenter.segment(text), item => item.segment) : Array.from(text);
+}
+function background() {
+    const w = terminal.clientWidth, h = terminal.clientHeight;
+    if (bits.width === w && bits.height === h) return;
+    bits.width = w;
+    bits.height = h;
+    const ctx = bits.getContext("2d");
+    ctx.font = "12px Consolas, monospace";
+    for (let x=0; x<w; x+=10) {
+        const strength = .06 + .24 * Math.pow(Math.abs(2*x/w-1), 4);
+        for (let y=10; y<h+10; y+=12) {
+            ctx.globalAlpha = strength * Math.random();
+            ctx.fillStyle = x%30 ? "#00ffd0" : "#7dff36";
+            ctx.fillText(Math.random()<.5 ? "1" : "0", x, y);
+        }
+    }
+}
+// Both styles measure the actual line, including source labels and cursor.
+function fitTail(value, node, container) {
+    const fits = text => {
+        node.textContent = text;
+        return container.scrollWidth <= container.clientWidth;
+    };
+    if (fits(value)) return;
+    let parts = value.trimEnd().split(/\s+/);
+    let joiner = " ";
+    if (!fits(parts[parts.length-1])) {
+        parts = chars(parts[parts.length-1]);
+        joiner = "";
+    }
+    let low = 0, high = parts.length;
+    while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (fits(parts.slice(mid).join(joiner))) high = mid;
+        else low = mid + 1;
+    }
+    node.textContent = parts.slice(low).join(joiner);
+}
+function fit() { fitTail(typed, output, rail); }
+function consoleFrame(data) {
+    terminal.hidden = false;
+    terminal.style.fontSize = Math.min(data.size, innerHeight * .42, innerWidth / 8) + "px";
+    terminal.style.setProperty("--opacity", data.alpha / 100);
+    background();
+    const next = data.lines.map(({label,text}) => {
+        const words = text.replace(/\n+/g, " · ").replace(/\s+/g," ").trim();
+        return label ? label + ": " + words : words;
+    }).join(" · ");
+    const id = data.lines.map(line => line.utterance).join("|");
+    if (id !== utterance) {
+        clearConsole();
+        terminal.hidden = false;
+        utterance = id;
+    }
+    if (target === next) { fit(); return; }
+    clearInterval(timer);
+    // Keep the unchanged prefix of an interim result. Remove corrections immediately.
+    const old = chars(typed), fresh = chars(next);
+    let at = 0;
+    while (at < old.length && old[at] === fresh[at]) at++;
+    target = next;
+    const demo = data.lines[0]?.label === "Тест OBS";
+    const limit = demo ? 180 : 44;
+    at = Math.max(at, fresh.length - limit);
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) at = fresh.length;
+    typed = fresh.slice(0, at).join("");
+    fit();
+    if (at === fresh.length) return;
+    timer = setInterval(() => {
+        typed += fresh[at++];
+        fit();
+        if (at >= fresh.length) clearInterval(timer);
+    }, demo ? 24 : 16);
+}
+function clearConsole() {
+    clearInterval(timer);
+    terminal.hidden = true;
+    output.textContent = utterance = typed = target = "";
+}
+function render(data) {
+    frame = data;
+    main.replaceChildren();
+    if (data.theme === "console") {
+        consoleFrame(data);
+        return;
+    }
+    clearConsole();
+    if (!data.lines.length) return;
+    main.style.color = data.color;
+    main.style.setProperty("--panel", "rgba(9,14,22," + data.alpha / 100 + ")");
+    main.style.fontSize = data.size + "px";
+    for (const {label, text} of data.lines) {
+        const panel = document.createElement("section");
+        main.append(panel);
+        text.split("\n").forEach((value, i) => {
+            const line = document.createElement("div");
+            line.className = "caption";
+            panel.append(line);
+            if (label && i === 0) {
+                const tag = document.createElement("small");
+                tag.textContent = label;
+                line.append(tag);
+                if (tag.offsetWidth > main.clientWidth * .6) tag.remove();
+            }
+            const words = document.createElement("span");
+            line.append(words);
+            fitTail(value, words, line);
+        });
+    }
+}
+window.addEventListener("resize", () => { if (frame) render(frame); });
+const pageVersion = "__PAGE_VERSION__";
+function connect() {
+    const events = new EventSource("events");
+    events.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.version && data.version !== pageVersion) {
+            events.close();
+            location.reload();
+            return;
+        }
+        render(data);
+    };
+    events.onerror = () => {
+        render({lines:[]});
+        events.close();
+        setTimeout(connect, 1500);
+    };
+}
+connect();
+</script>
+</html>

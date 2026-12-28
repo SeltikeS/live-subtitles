@@ -42,7 +42,7 @@ class NLLB:
 
         if not all((MODEL / name).is_file() for name in
                    ("model.bin", "config.json", "tokenizer.json", "shared_vocabulary.txt")):
-            raise ValueError("Для перевода установите NLLB на вкладке «Настройки»")
+            raise ValueError("Для перевода установите NLLB на вкладке «Модели»")
         self.model = ctranslate2.Translator(str(MODEL), device="cpu", compute_type="int8")
         self.tokenizer = Tokenizer.from_file(str(MODEL / "tokenizer.json"))
 

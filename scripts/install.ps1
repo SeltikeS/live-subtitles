@@ -1,7 +1,7 @@
 param(
     [ValidateSet('auto','cpu','cuda')][string]$Device='auto',
     [ValidateSet('small','large-v3')][string]$Model='small',
-    [ValidateSet('small','large-v3','nllb')][string]$Download,
+    [ValidateSet('small','large-v3','nllb','gigaam','gigaam-cuda')][string]$Download,
     [switch]$Translation
 )
 $ErrorActionPreference='Stop'
@@ -18,7 +18,21 @@ function Fetch-Verified($url,$path,$sha) {
 }
 
 function Install-Weights([string]$name) {
-    if ($name -eq 'nllb') {
+    if ($name -in 'gigaam','gigaam-cuda') {
+        $manifest = Get-Content -Raw config/gigaam.json | ConvertFrom-Json
+        $repo = $manifest.repo
+        if ($name -eq 'gigaam-cuda') {
+            $tool = if (Test-Path .runtime/uv.exe) {'.runtime/uv.exe'} else {'uv.exe'}
+            if (!(Test-Path .venv/Lib/site-packages/nvidia/cudnn/bin)) {
+                throw 'Run install.cmd -Device cuda first.'
+            }
+            & $tool pip install --python .venv/Scripts/python.exe --target .runtime/giga-cuda --only-binary :all: --no-deps -r config/requirements-giga-cuda.txt
+            if ($LASTEXITCODE) {throw 'GPU runtime installation failed'}
+            $manifest.files.psobject.Properties.Remove('v3_e2e_ctc.int8.onnx')
+            $manifest.files | Add-Member -NotePropertyName 'v3_e2e_ctc.onnx' -NotePropertyValue $manifest.cuda
+            $name = 'gigaam'
+        }
+    } elseif ($name -eq 'nllb') {
         Write-Host 'NLLB-200 INT8 (~643 MB). CC BY-NC 4.0, non-commercial use only.'
         $manifest = Get-Content -Raw config/translation-model.json | ConvertFrom-Json
         $repo = $manifest.repo
