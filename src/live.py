@@ -1,4 +1,4 @@
-"""Live, offline, independent Vosk decoders for WASAPI sources."""
+"""Live, offline, independent decoders for WASAPI sources."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import shutil
@@ -6,7 +6,8 @@ import sys
 
 from capture import capture, choose_sources, kind, pa
 from translation import NLLB, engine
-from recognition import VOSK_LANGUAGES, VoskStream, StreamRecognizer, vosk_decoder
+from live_models import LIVE_MODELS, stream_factory_for
+from recognition import VOSK_LANGUAGES, StreamRecognizer, vosk_decoder
 
 
 class Console:
@@ -74,7 +75,7 @@ class Console:
             self.draw()
 
 
-def run(audio, inputs, args, notify=None, stopping=None, stream_factory=VoskStream.create, translator=NLLB):
+def run(audio, inputs, args, notify=None, stopping=None, stream_factory=None, translator=NLLB):
     languages = {}
     for item in inputs:
         name = kind(item.device)
@@ -93,7 +94,9 @@ def run(audio, inputs, args, notify=None, stopping=None, stream_factory=VoskStre
         raise ValueError("Выберите off, ru или en.")
     if target != "off" and any(lang != target for lang in languages.values()):
         engine(translator)
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool, ThreadPoolExecutor(max_workers=1) as inference:
+        if stream_factory is None:
+            stream_factory = stream_factory_for(getattr(args, "model", "vosk"), languages.values(), inference)
         console = Console(languages, target, pool, notify, translator)
         decoders: dict[str, StreamRecognizer] = {
             name: stream_factory(lang,
@@ -132,6 +135,7 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--source", choices=["mic", "system", "both"])
+    parser.add_argument("--model", choices=LIVE_MODELS, default="vosk")
     parser.add_argument("--target", choices=["ru", "en", "off"])
     parser.add_argument("--seconds", type=int, default=0)
     for name in ("mic", "system"):

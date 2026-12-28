@@ -1,4 +1,5 @@
 -r requirements-cpu.txt
+onnx-asr==0.13.0
 vosk==0.3.41
 cffi==2.1.1
 pycparser==3.12

@@ -11,9 +11,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QGridLayout, QTabWidget, QSlider, QPlainTextEdit,
     QColorDialog, QFileDialog, QSystemTrayIcon, QMenu, QSizePolicy,
 )
+from obs_panel import ObsPanel
 from file_settings import Settings
 from capture import capture, devices, kind, select, Input, pa
 from live import run
+from live_models import LIVE_MODELS
 
 NAMES = {"mic": "Микрофон", "system": "Система"}
 TARGETS = {"off": "Без перевода", "ru": "На русский", "en": "На английский"}
@@ -30,6 +32,7 @@ border-radius:8px; padding:8px 12px;}
 QComboBox {padding-right:22px;}
 QComboBox QAbstractItemView {background:#202936; selection-background-color:#37605f;}
 QPlainTextEdit {background:#0d1219; font-size:16px; padding:14px;}
+QPushButton:checked {color:#70edda;border-color:#55decb;}
 QPushButton:hover, QComboBox:hover {background:#2b3849; border-color:#54718c;}
 QPushButton#primary {background:#63e4cf; color:#102626; font-weight:700; padding:11px 22px;}
 QPushButton#primary:hover {background:#96f4e3;}
@@ -93,6 +96,28 @@ def row(*items):
     return layout
 
 
+def fit_line(line, metrics, width):
+    """Keep the label and the longest suffix that fits at the current font size."""
+    label, separator, body = line.partition(" · ")
+    prefix = label + separator if separator and label in NAMES.values() else ""
+    words = (body if prefix else line).split()
+    if not words:
+        return ""
+    if metrics.horizontalAdvance(prefix) > width * .6:
+        prefix = ""
+    if metrics.horizontalAdvance(prefix + words[-1]) > width:
+        return prefix + metrics.elidedText(words[-1], Qt.ElideLeft,
+                                            max(0, width - metrics.horizontalAdvance(prefix)))
+    lo, hi = 0, len(words) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if metrics.horizontalAdvance(prefix + " ".join(words[mid:])) <= width:
+            hi = mid
+        else:
+            lo = mid + 1
+    return prefix + " ".join(words[lo:])
+
+
 class Overlay(QWidget):
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -105,7 +130,7 @@ class Overlay(QWidget):
         self.text = QLabel()
         self.text.setTextFormat(Qt.PlainText)
         self.text.setAlignment(Qt.AlignCenter)
-        self.text.setWordWrap(True)
+        self.text.setWordWrap(False)
         layout.addWidget(self.text)
         self.anchor = None
 
@@ -128,8 +153,11 @@ class Overlay(QWidget):
         self.text.setStyleSheet(
             f"background:rgba(9,14,22,{alpha}%);color:{color};"
             f"font:600 {size}px 'Segoe UI';padding:12px 20px;border-radius:14px;")
-        self.text.setText(text)
-        height = max(size + 34, self.text.heightForWidth(width))
+        self.text.ensurePolished()
+        metrics = self.text.fontMetrics()
+        lines = [fit_line(line, metrics, width - 46) for line in text.splitlines()]
+        self.text.setText("\n".join(lines))
+        height = max(size + 34, self.text.sizeHint().height())
         self.setFixedSize(width, min(height, rect.height()))
         if screen is None:
             point = QPoint(rect.center().x() - width // 2, rect.bottom() - self.height() - 85)
@@ -143,9 +171,10 @@ class Worker(QThread):
     caption = Signal(str, int, str, str)
     failed = Signal(str)
 
-    def __init__(self, selection, target):
+    def __init__(self, selection, target, model):
         super().__init__()
         self.selection = selection
+        self.model = model
         self.target = target
 
     def run(self):
@@ -154,7 +183,7 @@ class Worker(QThread):
             audio = pa.PyAudio()
             entries, _ = devices(audio)
             sources = []
-            args = SimpleNamespace(source="desktop", target=self.target, seconds=0)
+            args = SimpleNamespace(source="desktop", model=self.model, target=self.target, seconds=0)
             for name, (index, title, lang) in self.selection.items():
                 entry = select(entries, name, index)
                 if title != entry["name"]:
@@ -218,8 +247,19 @@ class Window(QWidget):
         self.build_live()
         self.build_overlay()
         self.build_video()
-        self.settings = Settings(self.file_lang, self.file_target)
-        self.tabs.addTab(self.settings, "Настройки")
+        self.settings = Settings(self.file_lang, self.file_target, self.live_model)
+        self.tabs.addTab(self.settings, "Модели")
+        self.export_layout.addWidget(self.settings.export)
+        self.settings.export.hide()
+        self.export_toggle.toggled.connect(self.settings.export.setVisible)
+        for box in (self.live_model, self.settings.profile, self.settings.model, self.settings.device):
+            box.currentIndexChanged.connect(self.update_models)
+        self.obs = ObsPanel(self.store, lambda: (self.font_size.value(), self.alpha.value(),
+                                                self.color, self.delay.value()))
+        obs_index = self.tabs.addTab(self.obs, "OBS")
+        self.update_models()
+        self.obs.active_changed.connect(
+            lambda active: self.tabs.setTabText(obs_index, "OBS · вкл." if active else "OBS"))
         self.setAcceptDrops(True)
         main.addWidget(self.message)
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -231,6 +271,7 @@ class Window(QWidget):
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda reason: self.restore() if reason == QSystemTrayIcon.Trigger else None)
         if scan:
+            self.obs.restore()
             self.refresh()
         self.tray_button.setEnabled(QSystemTrayIcon.isSystemTrayAvailable())
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.toggle)
@@ -271,6 +312,9 @@ class Window(QWidget):
         grid.addWidget(label("Перевод"), 3, 0)
         grid.addWidget(self.target, 3, 1)
         grid.addWidget(button("Обновить", self.refresh), 3, 2)
+        self.live_model = combo(LIVE_MODELS, self.store.value("live_model", "vosk"))
+        self.live_link = button("", lambda: self.tabs.setCurrentWidget(self.settings))
+        layout.addLayout(row(self.live_link, None))
         layout.addWidget(self.panel)
         self.show_overlay = QCheckBox("Поверх окон")
         self.show_overlay.setChecked(self.store.value("show", True, type=bool))
@@ -340,6 +384,10 @@ class Window(QWidget):
         self.lock = QCheckBox("Пропускать щелчки мыши")
         self.lock.setChecked(self.store.value("lock", False, type=bool))
         self.lock.toggled.connect(self.redraw)
+        self.source_labels = QCheckBox("Подписи источников")
+        self.source_labels.setChecked(self.store.value("overlay/labels", False, type=bool))
+        self.source_labels.toggled.connect(self.redraw)
+        layout.addWidget(self.source_labels)
         self.demo = QCheckBox("Показать пример на экране")
         self.demo.toggled.connect(self.redraw)
         layout.addLayout(row(self.demo, None, self.lock))
@@ -363,7 +411,9 @@ class Window(QWidget):
         self.preview.setStyleSheet(f"background:rgba(9,14,22,{alpha}%);color:{self.color};"
                                    f"font:600 {size}px 'Segoe UI';border-radius:12px;")
         self.preview.setText(sample)
-        text = "\n".join(f"{NAMES[k]} · {self.lines[k][1]}" for k in NAMES if k in self.lines)
+        labels = self.source_labels.isChecked()
+        text = "\n".join((f"{NAMES[k]} · " if labels else "") + self.lines[k][1]
+                         for k in NAMES if k in self.lines)
         self.current.setText(text[-240:] or "Звук и текст не записываются на диск.")
         if self.demo.isChecked():
             text = sample
@@ -371,6 +421,8 @@ class Window(QWidget):
             text = ""
         self.overlay.setWindowFlag(Qt.WindowTransparentForInput, self.lock.isChecked())
         self.overlay.display(text, size, alpha, self.color)
+        if hasattr(self, "obs"):
+            self.obs.publish()
 
     def build_video(self):
         layout = self.page("Видео и файлы")
@@ -394,6 +446,12 @@ class Window(QWidget):
         hint = label("Перетащите файлы в окно. Для SRT и VTT выберите язык оригинала и перевод.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        self.video_link = button("", lambda: self.tabs.setCurrentWidget(self.settings))
+        self.export_toggle = QPushButton("Параметры экспорта")
+        self.export_toggle.setCheckable(True)
+        layout.addLayout(row(self.video_link, None, self.export_toggle))
+        self.export_layout = QVBoxLayout()
+        layout.addLayout(self.export_layout)
         layout.addWidget(self.priority)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -405,6 +463,13 @@ class Window(QWidget):
         self.tracks = button("Дорожки", self.list_tracks)
         self.sample = button("Тестовое видео", self.sample_video)
         layout.addLayout(row(self.tracks, self.sample, button("Папка результатов", self.open_results), None, self.cancel, self.files))
+
+    def update_models(self):
+        self.live_link.setText(self.live_model.currentText() + "  ›")
+        settings = self.settings
+        device = "CPU" if settings.model.currentData() == "vosk" else settings.device.currentText()
+        self.video_link.setText(f"{settings.model.currentText()} · {device}  ›")
+        self.obs.fields["partial"].setVisible(self.live_model.currentData() == "vosk")
 
     def list_tracks(self):
         path, _ = QFileDialog.getOpenFileName(self, "Выберите видео")
@@ -509,9 +574,11 @@ class Window(QWidget):
         self.start.setText("Остановить")
         self.start.setObjectName("stop")
         self.start.setStyleSheet(self.styleSheet())
+        self.live_model.setEnabled(False)
         self.panel.setEnabled(False)
         self.monitor.setEnabled(False)
-        self.worker = Worker(selected, "monitor" if monitor else self.target.currentData())
+        self.worker = Worker(selected, "monitor" if monitor else self.target.currentData(),
+                             self.live_model.currentData())
         if monitor:
             self.status.setText("Проверка звука")
             self.worker.levels.connect(self.current.setText)
@@ -526,6 +593,8 @@ class Window(QWidget):
             self.status.setText("В эфире")
             self.tray.setToolTip("Live Subtitles · В эфире")
             return
+        self.obs.receive(source, seq, stage, text, self.target.currentData(),
+                         self.inputs[source][2].currentData())
         if stage in ("translation", "final") and text:
             marker = " → " if stage == "translation" else " · "
             self.history.appendPlainText(NAMES[source] + marker + text)
@@ -541,7 +610,7 @@ class Window(QWidget):
             timer = self.timers[source] = QTimer(self)
             timer.setSingleShot(True)
             timer.timeout.connect(lambda: self.expire(source))
-        self.lines[source] = (seq, text[-320:])
+        self.lines[source] = (seq, text)
         self.timers[source].start(self.delay.value() * 1000)
         self.redraw()
 
@@ -560,6 +629,7 @@ class Window(QWidget):
         self.worker = None
         self.sync_priority()
         self.start.setEnabled(True)
+        self.live_model.setEnabled(True)
         self.panel.setEnabled(True)
         self.monitor.setEnabled(True)
         self.status.setText("Остановлено")
@@ -567,6 +637,7 @@ class Window(QWidget):
         self.start.setText("Начать эфир")
         self.start.setObjectName("primary")
         self.start.setStyleSheet(self.styleSheet())
+        self.obs.clear()
         self.lines.clear()
         self.redraw()
         if self.exiting:
@@ -604,10 +675,13 @@ class Window(QWidget):
             self.store.setValue(key, getattr(self, key).value())
         self.store.setValue("priority", self.priority.isChecked())
         self.store.setValue("color", self.color)
+        self.store.setValue("overlay/labels", self.source_labels.isChecked())
         self.store.setValue("lock", self.lock.isChecked())
+        self.store.setValue("live_model", self.live_model.currentData())
         self.store.setValue("target", self.target.currentData())
         self.store.setValue("show", self.show_overlay.isChecked())
         self.store.setValue("position", self.overlay.anchor)
+        self.obs.shutdown()
         self.store.sync()
         self.overlay.close()
         self.tray.hide()
@@ -626,5 +700,3 @@ if __name__ == "__main__":
     if sys.argv[1:]:
         window.process_files(sys.argv[1:])
     sys.exit(app.exec())
-
-    def build_overlay(self):undefined
